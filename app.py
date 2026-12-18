@@ -13,7 +13,7 @@ from openpyxl.utils import get_column_letter
 from supabase import Client, create_client
 
 # ==============================================================================
-# 1. CONFIGURACIÓN GLOBAL, BRANDING SERGEM Y HORA COLOMBIA (UTC-5)
+# 1. CONFIGURACIÓN GLOBAL, BRANDING SERGEM, HORA COLOMBIA Y MAPA DE ZONAS
 # ==============================================================================
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -66,6 +66,35 @@ ESTADOS_AUDITORIA = ["Pendiente", "Con Observación", "Ajustado", "Autorizado"]
 ROLES_SISTEMA = ["admin_sergem", "jefe_zona", "encargado_punto", "auditor_cliente"]
 VEHICULOS_CATALOGO = ["Moto", "Carry", "Van", "Shopper", "Moto Carguero"]
 
+# Regionales oficiales por Jefe de Zona
+ZONAS_JEFE_ZONA = {
+    "John Pulido": {
+        "ARMENIA", "CALARCA", "TEBAIDA", "LA TEBAIDA", "CIRCASIA", "MANIZALES", "PEREIRA",
+        "DOSQUEBRADAS", "CHINCHINA", "VILLAMARIA",
+        "CALI", "SANTIAGO DE CALI", "PALMIRA", "JAMUNDI", "TULUA", "BUGA", "ZARZAL",
+        "ROLDANILLO", "CARTAGO", "CAICEDONIA", "YUMBO",
+        "POPAYAN", "CAUCA",
+    },
+    "Julieth Hernández": {
+        "BOGOTA", "BOGOTA D.C.", "CHIA", "SOACHA",
+        "BUCARAMANGA", "VILLAVICENCIO", "CUCUTA", "PAMPLONA", "BARRANCABERMEJA",
+        "NEIVA", "PASTO", "SAN JUAN DE PASTO", "NARINO",
+        "GIRARDOT", "RICAUTER", "RICAURTE",
+        "BARRANQUILLA", "CARTAGENA", "CARTAGENA DE INDIAS", "SANTA MARTA", "COSTA",
+    },
+    "Jahn Lukas": {
+        "MEDELLIN", "RIONEGRO", "ITAGUI", "BELLO", "LA CEJA", "ANTIOQUIA",
+        "SABANETA", "ENVIGADO", "AMAGA", "PUERTO BERRIO", "SAN PEDRO DE LOS MILAGROS",
+    },
+}
+
+JEFES_ZONA_LISTA = list(ZONAS_JEFE_ZONA.keys())
+
+SUBZONAS_ALIAS = {
+    "ejecafetero": {"ARMENIA", "CALARCA", "TEBAIDA", "LA TEBAIDA", "CIRCASIA", "MANIZALES", "PEREIRA", "DOSQUEBRADAS", "CHINCHINA", "VILLAMARIA"},
+    "cali": {"CALI", "SANTIAGO DE CALI", "PALMIRA", "JAMUNDI", "TULUA", "BUGA", "ZARZAL", "ROLDANILLO", "CARTAGO", "CAICEDONIA", "YUMBO", "POPAYAN"},
+}
+
 PLANTILLAS_TURNO = {
     "07:00 - 16:00 (Mañana 9h)": (time(7, 0), time(16, 0)),
     "07:30 - 16:30 (Mañana 9h)": (time(7, 30), time(16, 30)),
@@ -117,7 +146,6 @@ def _limpiar_float(val, default: float = 0.0) -> float:
 
 
 def _limpiar_time_sql(val) -> str | None:
-    """Normaliza valores de hora para columnas PostgreSQL TIME; retorna None si está vacío."""
     s = _limpiar_txt(val)
     if not s:
         return None
@@ -127,6 +155,87 @@ def _limpiar_time_sql(val) -> str | None:
         except Exception:
             continue
     return None
+
+
+def _normalizar_ciudad(val) -> str:
+    txt = _limpiar_txt(val).upper()
+    for t, s in (("Á", "A"), ("É", "E"), ("Í", "I"), ("Ó", "O"), ("Ú", "U"), ("Ñ", "N")):
+        txt = txt.replace(t, s)
+    return " ".join(txt.split())
+
+
+def resolver_jefe_zona_por_ciudad(ciudad_val) -> str:
+    c_norm = _normalizar_ciudad(ciudad_val)
+    for jefe, ciudades in ZONAS_JEFE_ZONA.items():
+        if c_norm in ciudades:
+            return jefe
+    return "Sin asignar"
+
+
+def obtener_ciudades_permitidas_usuario() -> set[str] | None:
+    """
+    Retorna None si el usuario tiene visibilidad nacional (admin_sergem o auditor con Todas).
+    Para jefe_zona / encargado_punto retorna el set normalizado de ciudades de su operación.
+    """
+    auth = st.session_state.get("auth", {})
+    rol = _limpiar_txt(auth.get("rol")).lower()
+    if rol == "admin_sergem":
+        return None
+
+    nombre = _normalizar_ciudad(auth.get("nombre")).lower()
+    usuario = _normalizar_ciudad(auth.get("usuario")).lower()
+    ciu_asig_raw = _limpiar_txt(auth.get("ciudad"))
+    ciu_asig_norm = _normalizar_ciudad(ciu_asig_raw).lower()
+
+    if rol == "jefe_zona":
+        if any(k in usuario or k in nombre or k in ciu_asig_norm for k in ("john", "pulido")):
+            return set(ZONAS_JEFE_ZONA["John Pulido"])
+        if any(k in usuario or k in nombre or k in ciu_asig_norm for k in ("julieth", "hernandez")):
+            return set(ZONAS_JEFE_ZONA["Julieth Hernández"])
+        if any(k in usuario or k in nombre or k in ciu_asig_norm for k in ("jahn", "lukas", "medellin", "antioquia")):
+            return set(ZONAS_JEFE_ZONA["Jahn Lukas"])
+        for alias_k, ciudades_sub in SUBZONAS_ALIAS.items():
+            if alias_k in usuario:
+                return set(ciudades_sub)
+
+    if ciu_asig_raw and ciu_asig_norm != "todas":
+        for jefe, ciudades in ZONAS_JEFE_ZONA.items():
+            if _normalizar_ciudad(jefe).lower() == ciu_asig_norm:
+                return set(ciudades)
+        return {_normalizar_ciudad(x) for x in ciu_asig_raw.split(",") if _limpiar_txt(x)}
+
+    if rol == "auditor_cliente":
+        return None
+    return set()
+
+
+def filtrar_df_por_alcance_usuario(df: pd.DataFrame, col_ciudad: str = "ciudad", col_cenco: str | None = "cenco") -> pd.DataFrame:
+    """Aplica el aislamiento estricto por Jefe de Zona / Ciudad / CENCO según el rol autenticado."""
+    if df is None or df.empty:
+        return pd.DataFrame() if df is None else df.copy()
+
+    auth = st.session_state.get("auth", {})
+    rol = _limpiar_txt(auth.get("rol")).lower()
+    if rol == "admin_sergem":
+        return df.copy()
+
+    out = df.copy()
+    cenco_usr = _limpiar_txt(auth.get("cenco"))
+    if col_cenco and col_cenco in out.columns and cenco_usr and cenco_usr.lower() != "todos":
+        cencos_perm = {_limpiar_txt(x) for x in cenco_usr.split(",") if _limpiar_txt(x)}
+        return out[out[col_cenco].apply(_limpiar_txt).isin(cencos_perm)].copy()
+
+    ciudades_perm = obtener_ciudades_permitidas_usuario()
+    if ciudades_perm is not None and col_ciudad in out.columns:
+        return out[out[col_ciudad].apply(_normalizar_ciudad).isin(ciudades_perm)].copy()
+
+    return out
+
+
+def filtrar_df_por_jefe_sel(df: pd.DataFrame, f_jefe: str, col_ciudad: str = "ciudad") -> pd.DataFrame:
+    if df is None or df.empty or not f_jefe or f_jefe == "Todos" or col_ciudad not in df.columns:
+        return pd.DataFrame() if df is None else df.copy()
+    return df[df[col_ciudad].apply(resolver_jefe_zona_por_ciudad) == f_jefe].copy()
 
 
 def _es_media_jornada(obs: str) -> bool:
@@ -166,7 +275,6 @@ def es_fecha_congelada(fecha_str: str) -> bool:
 
 
 def generar_siguiente_id_reg(df_reg: pd.DataFrame) -> str:
-    """Genera un ID_Reg único sin colisionar aunque se hayan eliminado registros previos."""
     prefijo = f"REG-{ahora_co().strftime('%Y%m%d')}-"
     max_seq = 0
     if df_reg is not None and not df_reg.empty and "id_reg" in df_reg.columns:
@@ -182,7 +290,6 @@ def generar_siguiente_id_reg(df_reg: pd.DataFrame) -> str:
 
 
 def _normalizar_df_cargado(clave: str, df: pd.DataFrame) -> pd.DataFrame:
-    """Garantiza tipos de datos consistentes (evita errores de comparación con None/str en pandas)."""
     if df is None or df.empty:
         return pd.DataFrame()
     df = df.copy()
@@ -352,12 +459,10 @@ st.markdown(
         font-weight: 700; text-align: center; border-top: 2px solid #0F2942;
     }
 
-    /* Filas tipo cebra */
     table.malla-tbl tbody tr.r-odd td { background-color: #FFFFFF; }
     table.malla-tbl tbody tr.r-even td { background-color: #EEF2F6; }
     table.malla-tbl tbody tr:hover td { background-color: #E0F2FE !important; }
 
-    /* Panel fijo IZQUIERDO */
     .st-l1 {
         position: sticky; left: 0px; z-index: 12;
         width: 215px; min-width: 215px; max-width: 215px;
@@ -378,7 +483,6 @@ st.markdown(
     table.malla-tbl thead th.st-l1, table.malla-tbl thead th.st-l2, table.malla-tbl thead th.st-l3,
     table.malla-tbl tfoot td.st-l1, table.malla-tbl tfoot td.st-l2, table.malla-tbl tfoot td.st-l3 { z-index: 30; }
 
-    /* Panel fijo DERECHO */
     .st-r1 {
         position: sticky; right: 230px; z-index: 12;
         width: 64px; min-width: 64px; max-width: 64px;
@@ -395,7 +499,6 @@ st.markdown(
     table.malla-tbl tfoot td.st-r1, table.malla-tbl tfoot td.st-r2, table.malla-tbl tfoot td.st-r3,
     table.malla-tbl tfoot td.st-r4, table.malla-tbl tfoot td.st-r5 { z-index: 30; }
 
-    /* Celdas interactivas de días */
     td.day-cell {
         width: 102px; min-width: 102px; max-width: 114px;
         text-align: center; padding: 3px 3px !important;
@@ -405,10 +508,7 @@ st.markdown(
         text-decoration: none !important; color: inherit !important;
         border-radius: 6px; transition: transform 0.08s ease, box-shadow 0.08s ease;
     }
-    a.cell-link:hover {
-        box-shadow: inset 0 0 0 2px #0F2942;
-        cursor: pointer;
-    }
+    a.cell-link:hover { box-shadow: inset 0 0 0 2px #0F2942; cursor: pointer; }
     .cell-empty-hint {
         display: flex; align-items: center; justify-content: center;
         height: 30px; color: transparent; font-size: 13px; font-weight: 700;
@@ -436,7 +536,6 @@ st.markdown(
     .desc-ok    { color: #166534 !important; }
     .hrs-over   { background: #FEF3C7 !important; color: #92400E !important; }
 
-    /* Semáforo de cobertura */
     .sem-red   { background: #FEE2E2 !important; color: #991B1B !important; font-weight: 700; }
     .sem-yel   { background: #FEF3C7 !important; color: #92400E !important; font-weight: 700; }
     .sem-grn   { background: #DCFCE7 !important; color: #166534 !important; font-weight: 700; }
@@ -482,7 +581,7 @@ def render_header(mostrar_badges: bool = True):
 
 
 # ==============================================================================
-# 3. CONEXIÓN A SUPABASE Y PERSISTENCIA DE SESIÓN EN URL (PARA CLIC EN CELDAS)
+# 3. CONEXIÓN A SUPABASE Y PERSISTENCIA DE SESIÓN EN URL
 # ==============================================================================
 @st.cache_resource
 def obtener_sb() -> Client | None:
@@ -607,7 +706,7 @@ def guardar_sesion_url(auth_dict: dict):
             ident = auth_dict.get("cedula") or auth_dict.get("usuario") or ""
             st.query_params["sid"] = f"{rol}:{ident}"
         else:
-            for k in ("sid", "ed_c", "ed_f", "p_fi", "p_ff", "p_ciu", "p_cli", "p_cmp"):
+            for k in ("sid", "ed_c", "ed_f", "p_fi", "p_ff", "p_jefe", "p_ciu", "p_cli", "p_cmp"):
                 if k in st.query_params:
                     del st.query_params[k]
     except Exception:
@@ -649,19 +748,18 @@ def restaurar_sesion_y_params_url():
                             "ciudad": r.get("ciudad_asignada", "Todas"), "cenco": r.get("cenco_asignado", "Todos"),
                         }
 
-    # Capturar clic de celda y limpiar todos los parámetros temporales para no pisar filtros futuros
     try:
         ed_c = st.query_params.get("ed_c", "")
         ed_f = st.query_params.get("ed_f", "")
         if ed_c and ed_f:
             st.session_state["celda_click_pendiente"] = (str(ed_c).strip(), str(ed_f).strip()[:10])
-            for k in ("p_fi", "p_ff", "p_ciu", "p_cli", "p_cmp"):
+            for k in ("p_fi", "p_ff", "p_jefe", "p_ciu", "p_cli", "p_cmp"):
                 val = st.query_params.get(k, "")
                 if val:
                     st.session_state[f"url_{k}"] = val
             if st.query_params.get("p_cmp") == "1":
                 st.session_state.modo_compacto = True
-            for k_del in ("ed_c", "ed_f", "p_fi", "p_ff", "p_ciu", "p_cli", "p_cmp"):
+            for k_del in ("ed_c", "ed_f", "p_fi", "p_ff", "p_jefe", "p_ciu", "p_cli", "p_cmp"):
                 if k_del in st.query_params:
                     del st.query_params[k_del]
     except Exception:
@@ -808,8 +906,15 @@ def _clase_color_turno(nov: str, hi: str) -> str:
         return "p-am"
 
 
-def _construir_filas_base_matriz(df_rango: pd.DataFrame, df_p: pd.DataFrame, f_ciu: str, f_busq: str, incluir_sin_turno: bool) -> list[tuple[str, str, str]]:
-    """Devuelve lista ordenada de (ciudad, nombre, cedula) a mostrar en la matriz."""
+def _construir_filas_base_matriz(
+    df_rango: pd.DataFrame,
+    df_p: pd.DataFrame,
+    f_jefe: str,
+    f_ciu: str,
+    f_busq: str,
+    incluir_sin_turno: bool,
+) -> list[tuple[str, str, str]]:
+    """Devuelve lista ordenada de (ciudad, nombre, cedula) respetando filtros activos."""
     personas_set = {}
     if not df_rango.empty:
         for (ciu, nom, ced), _ in df_rango.groupby(["ciudad", "mensajero", "cedula"]):
@@ -817,6 +922,7 @@ def _construir_filas_base_matriz(df_rango: pd.DataFrame, df_p: pd.DataFrame, f_c
 
     if incluir_sin_turno and not df_p.empty:
         act = df_p[df_p["estado"] == "Activo"].copy()
+        act = filtrar_df_por_jefe_sel(act, f_jefe, col_ciudad="ciudad")
         if f_ciu != "Todas":
             act = act[act["ciudad"] == f_ciu]
         if f_busq:
@@ -833,7 +939,6 @@ def _construir_filas_base_matriz(df_rango: pd.DataFrame, df_p: pd.DataFrame, f_c
 
 
 def generar_excel_matriz_colorizada(df_rango: pd.DataFrame, fechas_rango: list[str], titulo_filtro: str) -> bytes:
-    """Exporta la Matriz de Turnos con el mismo código de colores, totales y fila de cobertura."""
     import openpyxl
 
     wb = openpyxl.Workbook()
@@ -990,12 +1095,20 @@ def generar_excel_matriz_colorizada(df_rango: pd.DataFrame, fechas_rango: list[s
     return out.getvalue()
 
 
-def construir_comparativo_prog_vs_real(df_malla: pd.DataFrame, df_reg: pd.DataFrame, f_ini: str, f_fin: str, f_ciu: str) -> pd.DataFrame:
+def construir_comparativo_prog_vs_real(
+    df_malla: pd.DataFrame,
+    df_reg: pd.DataFrame,
+    f_ini: str,
+    f_fin: str,
+    f_jefe: str,
+    f_ciu: str,
+) -> pd.DataFrame:
     if df_malla.empty:
         return pd.DataFrame()
     dm = df_malla.copy()
     dm["fecha"] = dm["fecha"].astype(str).str[:10]
     dm = dm[(dm["fecha"] >= f_ini) & (dm["fecha"] <= f_fin) & (dm["tipo_novedad"].isin(["TURNO", "APOYO"]))]
+    dm = filtrar_df_por_jefe_sel(dm, f_jefe, col_ciudad="ciudad")
     if f_ciu != "Todas":
         dm = dm[dm["ciudad"] == f_ciu]
     if dm.empty:
@@ -1041,6 +1154,7 @@ def construir_comparativo_prog_vs_real(df_malla: pd.DataFrame, df_reg: pd.DataFr
 
         filas.append({
             "Fecha": f_s,
+            "Jefe de Zona": resolver_jefe_zona_por_ciudad(rm["ciudad"]),
             "Ciudad": rm["ciudad"],
             "Cédula": ced,
             "Colaborador": rm["mensajero"],
@@ -1130,7 +1244,8 @@ def construir_prefactura_desde_aprobados(df_reg: pd.DataFrame, df_cencos: pd.Dat
             est_aud = _limpiar_txt(rg.get("estado_auditoria")) or "Pendiente"
 
         filas.append({
-            "Quincena": q, "Cliente": emp, "CENCO": cc, "Punto de Venta": pv,
+            "Quincena": q, "Jefe de Zona": resolver_jefe_zona_por_ciudad(ciu),
+            "Cliente": emp, "CENCO": cc, "Punto de Venta": pv,
             "Ciudad": ciu, "Cédula": ced, "Mensajero": mens, "Vehículo": veh,
             "Días": dias_lista, "Cant. Días": cant_dias, "Horas Extras": he_pagar,
             "Días Dom/Fest": dias_df, "Horas Dom/Fest": horas_df,
@@ -1169,21 +1284,21 @@ def generar_excel_estilizado(hojas: dict[str, pd.DataFrame]) -> bytes:
 
 
 # ==============================================================================
-# 5. MODALES INTERACTIVOS DE LA MATRIZ (EDICIÓN EN CELDA, CLONAR, PERMUTA)
+# 5. MODALES INTERACTIVOS (AISLADOS POR ZONA PARA JEFES DE ZONA)
 # ==============================================================================
 @st.dialog("✏️ Programar / Editar Novedad en Matriz", width="large")
 def dialogo_editar_celda(cedula_ini: str | None = None, fecha_ini_str: str | None = None):
-    df_p = st.session_state.get("df_personal", pd.DataFrame())
-    df_m = st.session_state.get("df_malla", pd.DataFrame()).copy()
-    df_c = st.session_state.get("df_cencos", pd.DataFrame())
+    df_p = filtrar_df_por_alcance_usuario(st.session_state.get("df_personal", pd.DataFrame()), col_ciudad="ciudad", col_cenco=None)
+    df_m = filtrar_df_por_alcance_usuario(st.session_state.get("df_malla", pd.DataFrame()), col_ciudad="ciudad", col_cenco="cenco")
+    df_c = filtrar_df_por_alcance_usuario(st.session_state.get("df_cencos", pd.DataFrame()), col_ciudad="ciudad", col_cenco="cenco")
 
     if df_p.empty:
-        st.error("No hay colaboradores cargados en `personal`.")
+        st.error("No hay colaboradores disponibles dentro de tu zona asignada.")
         return
 
     df_act = df_p[df_p["estado"] == "Activo"].sort_values(by="nombre_completo")
     if df_act.empty:
-        st.error("No hay colaboradores en estado Activo.")
+        st.error("No hay colaboradores activos en tu zona.")
         return
 
     ops_pers = {f"{r['nombre_completo']} ({_limpiar_txt(r['cedula'])} - {r['ciudad']})": r for _, r in df_act.iterrows()}
@@ -1347,10 +1462,10 @@ def dialogo_editar_celda(cedula_ini: str | None = None, fecha_ini_str: str | Non
 
 
 @st.dialog("📋 Clonar Semana Anterior", width="medium")
-def dialogo_clonar_semana(ciudad_default: str):
-    df_m = st.session_state.get("df_malla", pd.DataFrame()).copy()
+def dialogo_clonar_semana(ciudad_default: str, jefe_default: str = "Todos"):
+    df_m = filtrar_df_por_alcance_usuario(st.session_state.get("df_malla", pd.DataFrame()), col_ciudad="ciudad", col_cenco="cenco")
     if df_m.empty:
-        st.info("No hay datos de malla para clonar.")
+        st.info("No hay datos de malla en tu zona para clonar.")
         return
 
     hoy = hoy_co()
@@ -1361,9 +1476,16 @@ def dialogo_clonar_semana(ciudad_default: str):
     f_orig = c1.date_input("Lunes semana ORIGEN:", value=lunes_ant)
     f_dest = c2.date_input("Lunes semana DESTINO:", value=lunes_act)
 
+    rol_act = _limpiar_txt(st.session_state.auth.get("rol")).lower()
+    if rol_act == "admin_sergem":
+        j_opts = ["Todos"] + JEFES_ZONA_LISTA + ["Sin asignar"]
+        idx_j = j_opts.index(jefe_default) if jefe_default in j_opts else 0
+        jefe_clon = st.selectbox("👔 Jefe de Zona a clonar:", j_opts, index=idx_j)
+        df_m = filtrar_df_por_jefe_sel(df_m, jefe_clon, col_ciudad="ciudad")
+
     ciudades = ["Todas"] + sorted(df_m["ciudad"].dropna().astype(str).unique().tolist())
     idx_c = ciudades.index(ciudad_default) if ciudad_default in ciudades else 0
-    ciu_clon = st.selectbox("Filtrar Ciudad a clonar:", ciudades, index=idx_c)
+    ciu_clon = st.selectbox("📍 Filtrar Ciudad a clonar:", ciudades, index=idx_c)
     solo_turnos = st.checkbox("Clonar solo turnos, apoyos y descansos (omitir incapacidades/permisos)", value=True)
 
     st.caption(
@@ -1422,9 +1544,9 @@ def dialogo_clonar_semana(ciudad_default: str):
 
 @st.dialog("🔄 Intercambiar Turno (Permuta entre Colaboradores)", width="medium")
 def dialogo_permuta():
-    df_m = st.session_state.get("df_malla", pd.DataFrame()).copy()
+    df_m = filtrar_df_por_alcance_usuario(st.session_state.get("df_malla", pd.DataFrame()), col_ciudad="ciudad", col_cenco="cenco")
     if df_m.empty:
-        st.info("No hay turnos cargados para permutar.")
+        st.info("No hay turnos cargados en tu zona para permutar.")
         return
 
     df_m["fecha"] = df_m["fecha"].astype(str).str[:10]
@@ -1433,7 +1555,7 @@ def dialogo_permuta():
 
     sub = df_m[(df_m["fecha"] == f_str) & (df_m["bloque"] == 1)].sort_values(by="mensajero")
     if len(sub) < 2:
-        st.warning(f"Se necesitan al menos 2 colaboradores programados el {f_str} para intercambiar turnos.")
+        st.warning(f"Se necesitan al menos 2 colaboradores programados en tu zona el {f_str} para intercambiar turnos.")
         return
 
     ops = {
@@ -1904,9 +2026,12 @@ def _render_semaforo_cobertura(df_rango: pd.DataFrame, fechas_rango: list[str], 
 
 def render_tab_malla():
     mostrar_flash()
-    df_m = st.session_state.get("df_malla", pd.DataFrame()).copy()
-    df_p = st.session_state.get("df_personal", pd.DataFrame()).copy()
-    df_r = st.session_state.get("df_registros", pd.DataFrame()).copy()
+    rol_actual = _limpiar_txt(st.session_state.auth.get("rol")).lower()
+
+    # Aislamiento estricto por Jefe de Zona (para admin_sergem devuelve todo sin recortar)
+    df_m = filtrar_df_por_alcance_usuario(st.session_state.get("df_malla", pd.DataFrame()), col_ciudad="ciudad", col_cenco="cenco")
+    df_p = filtrar_df_por_alcance_usuario(st.session_state.get("df_personal", pd.DataFrame()), col_ciudad="ciudad", col_cenco=None)
+    df_r = filtrar_df_por_alcance_usuario(st.session_state.get("df_registros", pd.DataFrame()), col_ciudad="ciudad", col_cenco="cenco")
 
     celda_pend = st.session_state.pop("celda_click_pendiente", None)
     if celda_pend:
@@ -1915,12 +2040,12 @@ def render_tab_malla():
     if not df_m.empty:
         df_m["fecha"] = df_m["fecha"].astype(str).str[:10]
 
-    ciudad_usr = st.session_state.auth.get("ciudad", "Todas")
     hoy = hoy_co()
     lunes_actual = hoy - timedelta(days=hoy.weekday())
 
     url_fi = st.session_state.pop("url_p_fi", None)
     url_ff = st.session_state.pop("url_p_ff", None)
+    url_jefe = st.session_state.pop("url_p_jefe", None)
     url_ciu = st.session_state.pop("url_p_ciu", None)
     url_cli = st.session_state.pop("url_p_cli", None)
 
@@ -1966,27 +2091,41 @@ def render_tab_malla():
         st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
         st.session_state.modo_compacto = st.toggle("🖥️ Expandir vista", value=st.session_state.modo_compacto)
 
-    cf1, cf2, cf3, cf4 = st.columns([1.05, 1.0, 1.45, 1.15])
+    if rol_actual == "admin_sergem":
+        cf0, cf1, cf2, cf3, cf4 = st.columns([1.1, 1.0, 0.95, 1.3, 1.05])
+        jefes_opts = ["Todos"] + JEFES_ZONA_LISTA + ["Sin asignar"]
+        idx_j = jefes_opts.index(url_jefe) if url_jefe in jefes_opts else 0
+        f_jefe = cf0.selectbox("👔 Jefe de Zona:", jefes_opts, index=idx_j, key="malla_f_jefe")
+    else:
+        cf1, cf2, cf3, cf4 = st.columns([1.05, 1.0, 1.45, 1.15])
+        f_jefe = "Todos"
+
+    df_m_j = filtrar_df_por_jefe_sel(df_m, f_jefe, col_ciudad="ciudad")
+    df_p_j = filtrar_df_por_jefe_sel(df_p, f_jefe, col_ciudad="ciudad")
+
     ciudades_set = set()
-    if not df_m.empty and "ciudad" in df_m.columns:
-        ciudades_set.update(df_m["ciudad"].dropna().astype(str).tolist())
-    if not df_p.empty and "ciudad" in df_p.columns:
-        ciudades_set.update(df_p["ciudad"].dropna().astype(str).tolist())
+    if not df_m_j.empty and "ciudad" in df_m_j.columns:
+        ciudades_set.update(df_m_j["ciudad"].dropna().astype(str).tolist())
+    if not df_p_j.empty and "ciudad" in df_p_j.columns:
+        ciudades_set.update(df_p_j["ciudad"].dropna().astype(str).tolist())
     ciudades = sorted(c for c in ciudades_set if c.strip())
 
-    ciu_pref = url_ciu if url_ciu in ciudades else (ciudad_usr if ciudad_usr in ciudades else "Todas")
-    idx_c = (ciudades.index(ciu_pref) + 1) if ciu_pref in ciudades else 0
+    idx_c = (ciudades.index(url_ciu) + 1) if url_ciu in ciudades else 0
     f_ciu = cf1.selectbox("📍 Ciudad:", ["Todas"] + ciudades, index=idx_c)
 
-    clientes = sorted(df_m["empresa_cliente"].dropna().astype(str).unique().tolist()) if not df_m.empty else []
+    clientes = sorted(df_m_j["empresa_cliente"].dropna().astype(str).unique().tolist()) if not df_m_j.empty else []
     idx_cli = (clientes.index(url_cli) + 1) if url_cli in clientes else 0
     f_cli = cf2.selectbox("🏢 Cliente:", ["Todos"] + clientes, index=idx_cli)
     f_busq = cf3.text_input("🔎 Buscar Colaborador / Cédula / Punto:").strip().lower()
     with cf4:
         st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
-        mostrar_sin_prog = st.checkbox("👥 Incluir sin turno", value=False, help="Muestra colaboradores activos sin turnos en este rango para programarlos con 1 clic")
+        mostrar_sin_prog = st.checkbox(
+            "👥 Incluir sin turno",
+            value=True,
+            help="Incluye colaboradores activos de la zona aunque aún no tengan turnos asignados en estas fechas",
+        )
 
-    df_f = df_m.copy()
+    df_f = df_m_j.copy()
     if not df_f.empty:
         if f_ciu != "Todas":
             df_f = df_f[df_f["ciudad"] == f_ciu]
@@ -2007,22 +2146,23 @@ def render_tab_malla():
     df_rango = df_f[df_f["fecha"].isin(fechas_rango)].copy() if not df_f.empty else pd.DataFrame()
 
     incluir_auto = mostrar_sin_prog or df_rango.empty
-    personas_matriz = _construir_filas_base_matriz(df_rango, df_p, f_ciu, f_busq, incluir_sin_turno=incluir_auto)
+    personas_matriz = _construir_filas_base_matriz(df_rango, df_p, f_jefe, f_ciu, f_busq, incluir_sin_turno=incluir_auto)
 
     ba1, ba2, ba3, ba4 = st.columns([1.2, 1.15, 1.15, 1.35])
     if ba1.button("➕ Asignar / Editar Turno", type="primary", use_container_width=True):
         dialogo_editar_celda(fecha_ini_str=f_ini.strftime("%Y-%m-%d"))
     if ba2.button("📋 Clonar Semana Anterior", use_container_width=True):
-        dialogo_clonar_semana(f_ciu)
+        dialogo_clonar_semana(f_ciu, f_jefe)
     if ba3.button("🔄 Permuta (Intercambiar)", use_container_width=True):
         dialogo_permuta()
     with ba4:
         if not df_rango.empty:
-            xls_mat = generar_excel_matriz_colorizada(df_rango, fechas_rango, f"{f_ciu} | {f_ini} a {f_fin}")
+            etq_exp = f"{f_jefe}_{f_ciu}" if f_jefe != "Todos" else f_ciu
+            xls_mat = generar_excel_matriz_colorizada(df_rango, fechas_rango, f"{etq_exp} | {f_ini} a {f_fin}")
             st.download_button(
                 "📥 Exportar Matriz Color (.xlsx)",
                 data=xls_mat,
-                file_name=f"MATRIZ_SERGEM_{f_ciu}_{f_ini.strftime('%Y%m%d')}.xlsx",
+                file_name=f"MATRIZ_SERGEM_{etq_exp}_{f_ini.strftime('%Y%m%d')}.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True,
             )
@@ -2047,6 +2187,7 @@ def render_tab_malla():
                 "sid": sid_val,
                 "p_fi": f_ini.strftime("%Y-%m-%d"),
                 "p_ff": f_fin.strftime("%Y-%m-%d"),
+                "p_jefe": f_jefe,
                 "p_ciu": f_ciu,
                 "p_cli": f_cli,
                 "p_cmp": "1" if st.session_state.modo_compacto else "0",
@@ -2064,7 +2205,7 @@ def render_tab_malla():
 
     with sub_cmp:
         st.caption("Compara automáticamente los turnos programados en `malla_programacion` contra las marcaciones reales en `registros_diarios`.")
-        df_comp = construir_comparativo_prog_vs_real(df_m, df_r, f_ini.strftime("%Y-%m-%d"), f_fin.strftime("%Y-%m-%d"), f_ciu)
+        df_comp = construir_comparativo_prog_vs_real(df_m, df_r, f_ini.strftime("%Y-%m-%d"), f_fin.strftime("%Y-%m-%d"), f_jefe, f_ciu)
         if df_comp.empty:
             st.info("No hay turnos programados en el rango para comparar.")
         else:
@@ -2083,19 +2224,22 @@ def render_tab_malla():
         c_d1, c_d2 = st.columns([1.2, 2.2])
         f_check = c_d1.date_input("🔎 Consultar personal disponible el día:", value=hoy)
         f_chk_s = f_check.strftime("%Y-%m-%d")
-        if not df_p.empty:
-            act_p = df_p[df_p["estado"] == "Activo"].copy()
+        if not df_p_j.empty:
+            act_p = df_p_j[df_p_j["estado"] == "Activo"].copy()
             if f_ciu != "Todas":
                 act_p = act_p[act_p["ciudad"] == f_ciu]
             prog_dia = set(df_m[df_m["fecha"] == f_chk_s]["cedula"].astype(str).str.strip().tolist()) if not df_m.empty else set()
-            libres = act_p[~act_p["cedula"].astype(str).str.strip().isin(prog_dia)]
-            c_d2.info(f"🟢 Hay **{len(libres)} colaborador(es) activos sin programación** el **{f_chk_s}** (filtro: {f_ciu}).")
-            st.dataframe(libres[["cedula", "nombre_completo", "ciudad", "celular", "placa", "vehiculo", "cenco_base"]], use_container_width=True, hide_index=True)
+            libres = act_p[~act_p["cedula"].astype(str).str.strip().isin(prog_dia)].copy()
+            libres["Jefe de Zona"] = libres["ciudad"].apply(resolver_jefe_zona_por_ciudad)
+            c_d2.info(f"🟢 Hay **{len(libres)} colaborador(es) activos sin programación** el **{f_chk_s}** (filtro: {f_jefe} / {f_ciu}).")
+            st.dataframe(libres[["Jefe de Zona", "cedula", "nombre_completo", "ciudad", "celular", "placa", "vehiculo", "cenco_base"]], use_container_width=True, hide_index=True)
 
         if not df_rango.empty:
-            st.markdown("**Resumen por Cliente y Ciudad (en el rango seleccionado)**")
+            st.markdown("**Resumen por Jefe de Zona, Cliente y Ciudad (en el rango seleccionado)**")
+            df_res_tmp = df_rango.copy()
+            df_res_tmp["jefe_zona"] = df_res_tmp["ciudad"].apply(resolver_jefe_zona_por_ciudad)
             res_cc = (
-                df_rango.groupby(["empresa_cliente", "ciudad"], as_index=False)
+                df_res_tmp.groupby(["jefe_zona", "empresa_cliente", "ciudad"], as_index=False)
                 .agg(
                     colaboradores=("cedula", "nunique"),
                     turnos=("tipo_novedad", lambda s: int(s.isin(["TURNO", "APOYO"]).sum())),
@@ -2110,24 +2254,12 @@ def render_tab_malla():
 # ==============================================================================
 # 9. PREFACTURA Y GLOSAS (ADMIN Y AUDITOR CLIENTE) + CONGELAMIENTO DE CORTES
 # ==============================================================================
-def _filtrar_registros_por_usuario(df_r: pd.DataFrame) -> pd.DataFrame:
-    if df_r.empty:
-        return df_r
-    cenco_usr = _limpiar_txt(st.session_state.auth.get("cenco"))
-    ciudad_usr = _limpiar_txt(st.session_state.auth.get("ciudad"))
-    if cenco_usr and cenco_usr.lower() != "todos":
-        return df_r[df_r["cenco"].astype(str).str.strip() == cenco_usr].copy()
-    if ciudad_usr and ciudad_usr.lower() != "todas":
-        return df_r[df_r["ciudad"].astype(str).str.upper() == ciudad_usr.upper()].copy()
-    return df_r.copy()
-
-
-def render_kpis_gerenciales(df_pref: pd.DataFrame):
+def render_kpis_gerenciales(df_pref: pd.DataFrame, df_pers_alcance: pd.DataFrame | None = None):
     tot_p = int(df_pref["Valor Liquidado ($)"].sum()) if not df_pref.empty else 0
     tot_a = int(df_pref[df_pref["Estado Auditoría"] == "Autorizado"]["Valor Liquidado ($)"].sum()) if not df_pref.empty else 0
     tot_rev = tot_p - tot_a
     pct = (tot_a / tot_p * 100) if tot_p > 0 else 0.0
-    df_p = st.session_state.get("df_personal", pd.DataFrame())
+    df_p = df_pers_alcance if df_pers_alcance is not None else st.session_state.get("df_personal", pd.DataFrame())
     activos = int((df_p["estado"] == "Activo").sum()) if not df_p.empty else 0
 
     k1, k2, k3, k4 = st.columns(4)
@@ -2139,26 +2271,32 @@ def render_kpis_gerenciales(df_pref: pd.DataFrame):
 
 def render_tab_prefactura(modo_auditor: bool = False):
     mostrar_flash()
-    df_r = st.session_state.get("df_registros", pd.DataFrame()).copy()
+    df_r = filtrar_df_por_alcance_usuario(st.session_state.get("df_registros", pd.DataFrame()), col_ciudad="ciudad", col_cenco="cenco")
     df_c = st.session_state.get("df_cencos", pd.DataFrame()).copy()
     df_g = st.session_state.get("df_glosas", pd.DataFrame()).copy()
-
-    if modo_auditor:
-        df_r = _filtrar_registros_por_usuario(df_r)
 
     df_pref = construir_prefactura_desde_aprobados(df_r, df_c, df_g)
     if df_pref.empty:
         st.info("Aún no hay marcaciones en estado **Aprobado** para generar la prefactura.")
         return
 
-    c1, c2, c3, c4 = st.columns(4)
     quincenas_disp = sorted(df_pref["Quincena"].unique().tolist(), reverse=True)
-    f_q = c1.selectbox("📆 Quincena:", ["Todas"] + quincenas_disp, key=f"pf_q_{modo_auditor}")
-    f_cli = c2.selectbox("🏢 Cliente:", ["Todos"] + sorted(df_pref["Cliente"].unique().tolist()), key=f"pf_cli_{modo_auditor}")
-    f_ciu = c3.selectbox("📍 Ciudad:", ["Todas"] + sorted(df_pref["Ciudad"].unique().tolist()), key=f"pf_ciu_{modo_auditor}")
-    f_est = c4.selectbox("🔍 Estado:", ["Todos"] + ESTADOS_AUDITORIA, key=f"pf_est_{modo_auditor}")
+    if not modo_auditor:
+        c0, c1, c2, c3, c4 = st.columns([1.05, 1.0, 1.0, 1.0, 1.0])
+        f_jefe = c0.selectbox("👔 Jefe de Zona:", ["Todos"] + JEFES_ZONA_LISTA + ["Sin asignar"], key="pf_f_jefe")
+    else:
+        c1, c2, c3, c4 = st.columns(4)
+        f_jefe = "Todos"
 
     df_v = df_pref.copy()
+    if f_jefe != "Todos":
+        df_v = df_v[df_v["Jefe de Zona"] == f_jefe]
+
+    f_q = c1.selectbox("📆 Quincena:", ["Todas"] + quincenas_disp, key=f"pf_q_{modo_auditor}")
+    f_cli = c2.selectbox("🏢 Cliente:", ["Todos"] + sorted(df_v["Cliente"].unique().tolist()), key=f"pf_cli_{modo_auditor}")
+    f_ciu = c3.selectbox("📍 Ciudad:", ["Todas"] + sorted(df_v["Ciudad"].unique().tolist()), key=f"pf_ciu_{modo_auditor}")
+    f_est = c4.selectbox("🔍 Estado:", ["Todos"] + ESTADOS_AUDITORIA, key=f"pf_est_{modo_auditor}")
+
     if f_q != "Todas":
         df_v = df_v[df_v["Quincena"] == f_q]
     if f_cli != "Todos":
@@ -2173,7 +2311,7 @@ def render_tab_prefactura(modo_auditor: bool = False):
         st.warning(f"🔒 El corte **{f_q}** está congelado (solo lectura).")
 
     dis_cols = [
-        "Quincena", "Cliente", "CENCO", "Punto de Venta", "Ciudad", "Cédula",
+        "Quincena", "Jefe de Zona", "Cliente", "CENCO", "Punto de Venta", "Ciudad", "Cédula",
         "Mensajero", "Vehículo", "Días", "Cant. Días", "Horas Extras",
         "Días Dom/Fest", "Horas Dom/Fest", "Valor Liquidado ($)",
     ]
@@ -2223,6 +2361,7 @@ def render_tab_prefactura(modo_auditor: bool = False):
                         st.error(f"Error: {err}")
     with cs2:
         df_resp = df_r[df_r["validacion"] == "Aprobado"].copy()
+        df_resp = filtrar_df_por_jefe_sel(df_resp, f_jefe, col_ciudad="ciudad")
         if modo_auditor and "horas_nocturnas" in df_resp.columns:
             df_resp = df_resp.drop(columns=["horas_nocturnas"])
         xlsx = generar_excel_estilizado({"Prefactura_Resumen": df_v, "Respaldo_Diario": df_resp})
@@ -2263,26 +2402,27 @@ def render_tab_prefactura(modo_auditor: bool = False):
 # ==============================================================================
 # 10. MARCACIONES DIARIAS, DIGITACIÓN RÁPIDA, NÓMINA, USUARIOS Y TARIFAS
 # ==============================================================================
-def render_tab_marcaciones(solo_mi_zona: bool = False):
+def render_tab_marcaciones():
     mostrar_flash()
-    df_r = st.session_state.get("df_registros", pd.DataFrame()).copy()
+    rol_actual = _limpiar_txt(st.session_state.auth.get("rol")).lower()
+    df_r = filtrar_df_por_alcance_usuario(st.session_state.get("df_registros", pd.DataFrame()), col_ciudad="ciudad", col_cenco="cenco")
     if df_r.empty:
-        st.info("Aún no hay marcaciones registradas en `registros_diarios`.")
+        st.info("Aún no hay marcaciones registradas en tu operación.")
         return
 
-    if solo_mi_zona:
-        df_r = _filtrar_registros_por_usuario(df_r)
-        if df_r.empty:
-            st.info("No hay marcaciones registradas para tu punto o zona asignada.")
-            return
+    if rol_actual == "admin_sergem":
+        f0, f1, f2, f3 = st.columns([1.1, 1.05, 1.05, 1.4])
+        f_jefe = f0.selectbox("👔 Jefe de Zona:", ["Todos"] + JEFES_ZONA_LISTA + ["Sin asignar"], key="val_f_jefe")
+    else:
+        f1, f2, f3 = st.columns([1.1, 1.1, 1.6])
+        f_jefe = "Todos"
 
-    f1, f2, f3 = st.columns([1.1, 1.1, 1.6])
-    ciu_opts = sorted(df_r["ciudad"].dropna().astype(str).unique().tolist())
+    df_v = filtrar_df_por_jefe_sel(df_r, f_jefe, col_ciudad="ciudad")
+    ciu_opts = sorted(df_v["ciudad"].dropna().astype(str).unique().tolist()) if not df_v.empty else []
     f_ciu = f1.selectbox("📍 Ciudad:", ["Todas"] + ciu_opts, key="val_f_ciu")
     f_est = f2.selectbox("✅ Validación:", ["Todos", "Pendiente Aprobación", "Aprobado", "Rechazado"], key="val_f_est")
     f_busq = f3.text_input("🔎 Buscar Mensajero / Cédula:", key="val_f_busq").strip().lower()
 
-    df_v = df_r.copy()
     if f_ciu != "Todas":
         df_v = df_v[df_v["ciudad"] == f_ciu]
     if f_est != "Todos":
@@ -2364,15 +2504,23 @@ def render_tab_marcaciones(solo_mi_zona: bool = False):
 def render_tab_digitacion_rapida():
     mostrar_flash()
     st.subheader("⚡ Digitación Rápida (Contingencia / Planillas Físicas)")
-    df_p = st.session_state.get("df_personal", pd.DataFrame())
-    df_c = st.session_state.get("df_cencos", pd.DataFrame())
+    rol_actual = _limpiar_txt(st.session_state.auth.get("rol")).lower()
+
+    df_p = filtrar_df_por_alcance_usuario(st.session_state.get("df_personal", pd.DataFrame()), col_ciudad="ciudad", col_cenco=None)
+    df_c = filtrar_df_por_alcance_usuario(st.session_state.get("df_cencos", pd.DataFrame()), col_ciudad="ciudad", col_cenco="cenco")
+
+    if rol_actual == "admin_sergem":
+        f_jefe_dig = st.selectbox("👔 Filtrar Colaboradores y CENCOs por Jefe de Zona:", ["Todos"] + JEFES_ZONA_LISTA + ["Sin asignar"], key="dig_f_jefe")
+        df_p = filtrar_df_por_jefe_sel(df_p, f_jefe_dig, col_ciudad="ciudad")
+        df_c = filtrar_df_por_jefe_sel(df_c, f_jefe_dig, col_ciudad="ciudad")
+
     if df_p.empty:
-        st.warning("No hay personal cargado.")
+        st.warning("No hay personal cargado para esta zona.")
         return
 
     df_act = df_p[df_p["estado"] == "Activo"].sort_values(by="nombre_completo")
     if df_act.empty:
-        st.warning("No hay personal en estado Activo.")
+        st.warning("No hay personal en estado Activo para esta zona.")
         return
 
     ops_p = {f"{r['nombre_completo']} ({r['cedula']} - {r['ciudad']})": r for _, r in df_act.iterrows()}
@@ -2464,7 +2612,20 @@ def render_tab_nomina_estadistica():
         st.info("Aún no hay marcaciones aprobadas para liquidar nómina.")
         return
 
-    nom_tot = aprob.groupby(["cedula", "mensajero"], as_index=False).agg(
+    n1, n2 = st.columns([1.2, 1.2])
+    f_jefe_nom = n1.selectbox("👔 Jefe de Zona:", ["Todos"] + JEFES_ZONA_LISTA + ["Sin asignar"], key="nom_f_jefe")
+    aprob = filtrar_df_por_jefe_sel(aprob, f_jefe_nom, col_ciudad="ciudad")
+    ciu_n = sorted(aprob["ciudad"].dropna().astype(str).unique().tolist()) if not aprob.empty else []
+    f_ciu_nom = n2.selectbox("📍 Ciudad:", ["Todas"] + ciu_n, key="nom_f_ciu")
+    if f_ciu_nom != "Todas":
+        aprob = aprob[aprob["ciudad"] == f_ciu_nom]
+
+    if aprob.empty:
+        st.info("No hay marcaciones aprobadas para el Jefe de Zona / Ciudad seleccionados.")
+        return
+
+    aprob["jefe_zona"] = aprob["ciudad"].apply(resolver_jefe_zona_por_ciudad)
+    nom_tot = aprob.groupby(["jefe_zona", "cedula", "mensajero"], as_index=False).agg(
         dias_laborados=("fecha", "nunique"),
         turnos=("id_reg", "count"),
         horas_netas=("horas_netas", lambda s: round(float(s.sum()), 2)),
@@ -2484,7 +2645,7 @@ def render_tab_nomina_estadistica():
     st.download_button(
         "📥 Descargar Excel de Nómina Interna (.xlsx)",
         data=xlsx_nom,
-        file_name=f"NOMINA_SERGEM_{hoy_co().strftime('%Y%m%d')}.xlsx",
+        file_name=f"NOMINA_SERGEM_{f_jefe_nom}_{hoy_co().strftime('%Y%m%d')}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         type="primary",
     )
@@ -2588,17 +2749,38 @@ def render_tab_personal_y_usuarios():
                         st.error(f"Error: {err}")
 
     st.markdown("### 👷 Base Maestra de Personal (`personal`)")
-    st.dataframe(st.session_state.get("df_personal", pd.DataFrame()), use_container_width=True, hide_index=True)
+    df_p_all = st.session_state.get("df_personal", pd.DataFrame()).copy()
+    if not df_p_all.empty:
+        df_p_all["jefe_zona"] = df_p_all["ciudad"].apply(resolver_jefe_zona_por_ciudad)
+        fp1, fp2, fp3 = st.columns([1.2, 1.1, 1.6])
+        f_j_p = fp1.selectbox("👔 Jefe de Zona:", ["Todos"] + JEFES_ZONA_LISTA + ["Sin asignar"], key="pers_f_jefe")
+        df_pv = filtrar_df_por_jefe_sel(df_p_all, f_j_p, col_ciudad="ciudad")
+        f_c_p = fp2.selectbox("📍 Ciudad:", ["Todas"] + sorted(df_pv["ciudad"].dropna().astype(str).unique().tolist()), key="pers_f_ciu")
+        f_b_p = fp3.text_input("🔎 Buscar por Nombre / Cédula:", key="pers_f_busq").strip().lower()
+        if f_c_p != "Todas":
+            df_pv = df_pv[df_pv["ciudad"] == f_c_p]
+        if f_b_p:
+            df_pv = df_pv[
+                df_pv["nombre_completo"].astype(str).str.lower().str.contains(f_b_p, na=False)
+                | df_pv["cedula"].astype(str).str.lower().str.contains(f_b_p, na=False)
+            ]
+        st.caption(f"Mostrando **{len(df_pv)}** de **{len(df_p_all)}** colaboradores registrados.")
+        st.dataframe(df_pv, use_container_width=True, hide_index=True)
+    else:
+        st.info("Sin registros en `personal`.")
 
 
 def render_tab_tarifas():
     mostrar_flash()
     st.subheader("💲 Matriz de Centros de Costo, Tarifas y Jornada Base")
-    st.session_state.jornada_base = st.number_input(
+    c_t1, c_t2 = st.columns([1, 1.4])
+    st.session_state.jornada_base = c_t1.number_input(
         "Jornada Productiva Base (horas/día):", min_value=4.0, max_value=12.0,
         value=float(st.session_state.jornada_base), step=0.5,
     )
-    df_c = st.session_state.get("df_cencos", pd.DataFrame())
+    f_jefe_tar = c_t2.selectbox("👔 Filtrar CENCOs por Jefe de Zona:", ["Todos"] + JEFES_ZONA_LISTA + ["Sin asignar"], key="tar_f_jefe")
+
+    df_c = filtrar_df_por_jefe_sel(st.session_state.get("df_cencos", pd.DataFrame()), f_jefe_tar, col_ciudad="ciudad")
     ed_ver = st.session_state.get("ed_ver", 0)
     cols_c = ["empresa_cliente", "cenco", "punto_venta", "ciudad", "vehiculo", "tarifa_dia", "valor_hora_extra", "tarifa_fija_dom_fest", "valor_hora_recargo_df", "valor_hora_base", "estado"]
     ed_c = st.data_editor(
@@ -2610,7 +2792,7 @@ def render_tab_tarifas():
             "vehiculo": st.column_config.SelectboxColumn("vehiculo", options=VEHICULOS_CATALOGO, required=True),
             "estado": st.column_config.SelectboxColumn("estado", options=["Activo", "Inactivo"], required=True),
         },
-        key=f"ed_cencos_tar_{ed_ver}",
+        key=f"ed_cencos_tar_{f_jefe_tar}_{ed_ver}",
     )
     if st.button("💾 Guardar Tarifas y CENCOs", type="primary"):
         filas_c = []
@@ -2653,12 +2835,15 @@ if not st.session_state.auth["autenticado"]:
     render_login()
 else:
     rol_actual = str(st.session_state.auth.get("rol", "")).strip().lower()
+    ciudades_perm_usr = obtener_ciudades_permitidas_usuario()
 
     with st.sidebar:
         if RUTA_LOGO:
             st.image(str(RUTA_LOGO), use_container_width=True)
         st.markdown(f"### 👤 {st.session_state.auth['nombre']}")
         st.caption(f"Rol: `{rol_actual}` | Sync: {st.session_state.get('ultima_sincro', '-')} (CO)")
+        if ciudades_perm_usr is not None and rol_actual == "jefe_zona":
+            st.caption(f"🗺️ Alcance: **{len(ciudades_perm_usr)} municipios/ciudades** de tu regional")
         if st.button("🔄 Sincronizar Supabase", use_container_width=True):
             cargar_todo(True)
             st.rerun()
@@ -2688,20 +2873,21 @@ else:
             f'<div class="role-strip">📋 <b>Panel Encargado de Punto ({html.escape(st.session_state.auth["nombre"])})</b> — Valida las marcaciones diarias de tu punto asignado.</div>',
             unsafe_allow_html=True,
         )
-        render_tab_marcaciones(solo_mi_zona=True)
+        render_tab_marcaciones()
 
     elif rol_actual == "auditor_cliente":
         st.markdown(
             f'<div class="role-strip">👨‍💼 <b>Auditoría Cliente ({html.escape(st.session_state.auth["nombre"])})</b> — Revisión de prefactura, glosas y respaldo horario.</div>',
             unsafe_allow_html=True,
         )
-        df_r_aud = _filtrar_registros_por_usuario(st.session_state.get("df_registros", pd.DataFrame()))
+        df_r_aud = filtrar_df_por_alcance_usuario(st.session_state.get("df_registros", pd.DataFrame()), col_ciudad="ciudad", col_cenco="cenco")
+        df_p_aud = filtrar_df_por_alcance_usuario(st.session_state.get("df_personal", pd.DataFrame()), col_ciudad="ciudad", col_cenco=None)
         df_pf_aud = construir_prefactura_desde_aprobados(
             df_r_aud,
             st.session_state.get("df_cencos", pd.DataFrame()),
             st.session_state.get("df_glosas", pd.DataFrame()),
         )
-        render_kpis_gerenciales(df_pf_aud)
+        render_kpis_gerenciales(df_pf_aud, df_p_aud)
         ta1, ta2 = st.tabs(["📊 1. Revisión de Prefactura y Autorización", "📋 2. Respaldo de Marcaciones (Solo Lectura)"])
         with ta1:
             render_tab_prefactura(modo_auditor=True)
@@ -2720,7 +2906,7 @@ else:
         with t1:
             render_tab_malla()
         with t2:
-            render_tab_marcaciones(solo_mi_zona=True)
+            render_tab_marcaciones()
         with t3:
             render_tab_digitacion_rapida()
 
@@ -2747,7 +2933,7 @@ else:
         with t2:
             render_tab_prefactura(modo_auditor=False)
         with t3:
-            render_tab_marcaciones(solo_mi_zona=False)
+            render_tab_marcaciones()
         with t4:
             render_tab_digitacion_rapida()
         with t5:
