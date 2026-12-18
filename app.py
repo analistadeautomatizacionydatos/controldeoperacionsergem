@@ -65,6 +65,7 @@ TIPOS_NOVEDAD = ["TURNO", "APOYO", "DESCANSO", "VACACIONES", "INCAPACIDAD", "PER
 ESTADOS_AUDITORIA = ["Pendiente", "Con Observación", "Ajustado", "Autorizado"]
 ROLES_SISTEMA = ["admin_sergem", "jefe_zona", "encargado_punto", "auditor_cliente"]
 VEHICULOS_CATALOGO = ["Moto", "Carry", "Van", "Shopper", "Moto Carguero"]
+ESTADOS_RETIRO = ["Liquidado / Retirado", "Inactivo"]
 
 # Regionales oficiales por Jefe de Zona
 ZONAS_JEFE_ZONA = {
@@ -93,6 +94,24 @@ JEFES_ZONA_LISTA = list(ZONAS_JEFE_ZONA.keys())
 SUBZONAS_ALIAS = {
     "ejecafetero": {"ARMENIA", "CALARCA", "TEBAIDA", "LA TEBAIDA", "CIRCASIA", "MANIZALES", "PEREIRA", "DOSQUEBRADAS", "CHINCHINA", "VILLAMARIA"},
     "cali": {"CALI", "SANTIAGO DE CALI", "PALMIRA", "JAMUNDI", "TULUA", "BUGA", "ZARZAL", "ROLDANILLO", "CARTAGO", "CAICEDONIA", "YUMBO", "POPAYAN"},
+}
+
+CIUDADES_CANONICAS_ZONA = {
+    "John Pulido": [
+        "ARMENIA", "BUGA", "CAICEDONIA", "CALARCA", "CARTAGO", "CHINCHINA",
+        "CIRCASIA", "DOSQUEBRADAS", "JAMUNDI", "LA TEBAIDA", "MANIZALES",
+        "PALMIRA", "PEREIRA", "POPAYAN", "ROLDANILLO", "SANTIAGO DE CALI",
+        "TULUA", "VILLAMARIA", "YUMBO", "ZARZAL",
+    ],
+    "Julieth Hernández": [
+        "BARRANCABERMEJA", "BARRANQUILLA", "BOGOTA", "BUCARAMANGA",
+        "CARTAGENA DE INDIAS", "CHIA", "CUCUTA", "GIRARDOT", "NEIVA",
+        "PAMPLONA", "SAN JUAN DE PASTO", "SANTA MARTA", "SOACHA", "VILLAVICENCIO",
+    ],
+    "Jahn Lukas": [
+        "AMAGA", "BELLO", "ENVIGADO", "ITAGUI", "LA CEJA", "MEDELLIN",
+        "PUERTO BERRIO", "RIONEGRO", "SABANETA", "SAN PEDRO DE LOS MILAGROS",
+    ],
 }
 
 PLANTILLAS_TURNO = {
@@ -238,6 +257,18 @@ def filtrar_df_por_jefe_sel(df: pd.DataFrame, f_jefe: str, col_ciudad: str = "ci
     return df[df[col_ciudad].apply(resolver_jefe_zona_por_ciudad) == f_jefe].copy()
 
 
+def obtener_ciudades_formulario() -> list[str]:
+    """Devuelve lista limpia y ordenada de ciudades permitidas para formularios de alta/reingreso."""
+    ciudades_perm = obtener_ciudades_permitidas_usuario()
+    todas_canonicas = sorted({c for lst in CIUDADES_CANONICAS_ZONA.values() for c in lst} | {"IBAGUE"})
+    if ciudades_perm is None:
+        return todas_canonicas
+    filtradas = [c for c in todas_canonicas if _normalizar_ciudad(c) in ciudades_perm]
+    if filtradas:
+        return filtradas
+    return sorted(ciudades_perm) if ciudades_perm else todas_canonicas
+
+
 def _es_media_jornada(obs: str) -> bool:
     return "MEDIA JORNADA" in _limpiar_txt(obs).upper()
 
@@ -341,9 +372,29 @@ st.markdown(
         display: none !important; visibility: hidden !important;
     }
     :root { color-scheme: light only; }
+    header[data-testid="stHeader"] {
+        background: transparent !important;
+        background-color: transparent !important;
+        border-bottom: none !important;
+        pointer-events: none !important;
+        height: 2.2rem !important;
+    }
+    header[data-testid="stHeader"] * {
+        pointer-events: auto !important;
+    }
+    [data-testid="stSidebarCollapsedControl"],
+    [data-testid="stSidebarCollapsedControl"] button,
+    [data-testid="stExpandSidebarButton"],
+    button[data-testid="stSidebarCollapseButton"] {
+        visibility: visible !important;
+        display: flex !important;
+        opacity: 1 !important;
+        z-index: 1000001 !important;
+        pointer-events: auto !important;
+    }
     .stApp { background-color: #F4F7FA !important; color: #1A202C !important; }
     .block-container {
-        padding-top: 0.7rem !important;
+        padding-top: 2.4rem !important;
         padding-bottom: 1rem !important;
         padding-left: 1.15rem !important;
         padding-right: 1.15rem !important;
@@ -362,9 +413,9 @@ st.markdown(
     }
     .sergem-header-top {
         display: flex; align-items: center; justify-content: space-between;
-        padding: 0.5rem 1.35rem; border-bottom: 3px solid #D32F2F; flex-wrap: wrap; gap: 0.75rem;
+        padding: 0.75rem 1.45rem; border-bottom: 3px solid #D32F2F; flex-wrap: wrap; gap: 0.75rem;
     }
-    .sergem-header-top img { max-height: 46px; width: auto; object-fit: contain; }
+    .sergem-header-top img { max-height: 54px; width: auto; object-fit: contain; }
     .sergem-header-title { flex: 1; text-align: center; min-width: 240px; }
     .sergem-header-title h2 { margin: 0 !important; color: #0F2942 !important; font-size: 1.15rem !important; font-weight: 800 !important; }
     .sergem-tag {
@@ -634,12 +685,26 @@ def upsert_sb(tabla: str, filas: list[dict], on_conflict: str) -> tuple[bool, st
         return False, str(exc)
 
 
-def eliminar_malla_rango_sb(cedula: str, fechas: list[str], bloque: int = 1) -> tuple[bool, str]:
+def actualizar_personal_sb(cedula: str, campos: dict) -> tuple[bool, str]:
     sb = obtener_sb()
     if sb is None:
         return False, "Sin conexión a Supabase."
     try:
-        sb.table("malla_programacion").delete().eq("cedula", cedula).eq("bloque", bloque).in_("fecha", fechas).execute()
+        sb.table("personal").update(campos).eq("cedula", cedula).execute()
+        return True, "OK"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def eliminar_malla_rango_sb(cedula: str, fechas: list[str], bloque: int | None = 1) -> tuple[bool, str]:
+    sb = obtener_sb()
+    if sb is None:
+        return False, "Sin conexión a Supabase."
+    try:
+        q = sb.table("malla_programacion").delete().eq("cedula", cedula).in_("fecha", fechas)
+        if bloque is not None:
+            q = q.eq("bloque", bloque)
+        q.execute()
         return True, "OK"
     except Exception as exc:
         return False, str(exc)
@@ -1604,6 +1669,319 @@ def dialogo_permuta():
             st.error(f"Error: {err}")
 
 
+@st.dialog("👤 Registrar Nuevo Trabajador", width="medium")
+def dialogo_nuevo_trabajador():
+    st.caption("Crea un colaborador nuevo en tu regional. Al guardar, quedará disponible de inmediato en la matriz de turnos.")
+    ciudades_disp = obtener_ciudades_formulario()
+    df_c_zona = filtrar_df_por_alcance_usuario(st.session_state.get("df_cencos", pd.DataFrame()), col_ciudad="ciudad", col_cenco="cenco")
+    df_p_all = st.session_state.get("df_personal", pd.DataFrame())
+
+    ops_lugar = {"(Sin CENCO base fijo / Supernumerario)": ("", "")}
+    if not df_c_zona.empty:
+        for _, rc in df_c_zona.sort_values(by=["ciudad", "empresa_cliente", "punto_venta"]).iterrows():
+            cc_val = _limpiar_txt(rc["cenco"])
+            lbl = f"{cc_val} | {rc['empresa_cliente']} - {rc['punto_venta']} ({rc['ciudad']})"
+            ops_lugar[lbl] = (cc_val, _limpiar_txt(rc["ciudad"]).upper())
+
+    with st.form("f_modal_nuevo_trabajador"):
+        c1, c2 = st.columns([1.4, 1])
+        nom_in = c1.text_input("Nombre Completo *:", placeholder="Ej. CARLOS ANDRES GOMEZ PEREZ")
+        ced_in = c2.text_input("Cédula (sin puntos) *:", placeholder="Ej. 1015444888")
+
+        c3, c4 = st.columns(2)
+        ciu_in = c3.selectbox("Ciudad / Regional *:", ciudades_disp)
+        veh_in = c4.selectbox("Vehículo *:", VEHICULOS_CATALOGO)
+
+        lugar_sel = st.selectbox("📍 Lugar donde va a trabajar (Cliente / CENCO):", list(ops_lugar.keys()))
+
+        c5, c6, c7 = st.columns(3)
+        cel_in = c5.text_input("Celular:", placeholder="Ej. 3001234567")
+        pla_in = c6.text_input("Placa:", placeholder="Ej. ABC12D")
+        vinc_in = c7.selectbox("Vinculación:", ["Fijo / Planta", "Prestación de Servicios"])
+
+        pin_in = st.text_input("PIN de acceso (opcional — si lo dejas vacío serán los últimos 4 dígitos de la cédula):", max_chars=6)
+
+        if st.form_submit_button("💾 Guardar Nuevo Trabajador", type="primary", use_container_width=True):
+            ced_ok = "".join(ch for ch in _limpiar_txt(ced_in) if ch.isdigit())
+            nom_ok = " ".join(_limpiar_txt(nom_in).upper().split())
+            if not ced_ok or len(ced_ok) < 5 or not nom_ok:
+                st.error("Ingresa un Nombre Completo válido y una Cédula numérica (sin puntos ni letras).")
+            elif not df_p_all.empty and ced_ok in set(df_p_all["cedula"].apply(_limpiar_txt).tolist()):
+                match_ex = df_p_all[df_p_all["cedula"].apply(_limpiar_txt) == ced_ok].iloc[0]
+                est_ex = _limpiar_txt(match_ex.get("estado"))
+                if est_ex != "Activo":
+                    st.warning(
+                        f"⚠️ La cédula **{ced_ok}** ({match_ex['nombre_completo']}) ya existe como **{est_ex}**. "
+                        "Usa el botón **🔄 Retirar / Reactivar Trabajador** para reactivarlo por reingreso sin perder su historial."
+                    )
+                else:
+                    st.error(
+                        f"⚠️ Ya existe un colaborador activo con la cédula **{ced_ok}** ({match_ex['nombre_completo']} — {match_ex.get('ciudad', '')})."
+                    )
+            else:
+                cc_sel, _ = ops_lugar[lugar_sel]
+                pin_ok = ("".join(ch for ch in _limpiar_txt(pin_in) if ch.isdigit()) or ced_ok[-4:]).zfill(4)
+                cel_ok = "".join(ch for ch in _limpiar_txt(cel_in) if ch.isdigit())
+                pla_ok = "".join(ch for ch in _limpiar_txt(pla_in).upper() if ch.isalnum())
+
+                fila_p = {
+                    "cedula": ced_ok,
+                    "pin": pin_ok,
+                    "nombre_completo": nom_ok,
+                    "celular": cel_ok or None,
+                    "placa": pla_ok or None,
+                    "vehiculo": veh_in,
+                    "vinculacion": vinc_in,
+                    "ciudad": ciu_in,
+                    "cenco_base": cc_sel or None,
+                    "estado": "Activo",
+                    "fecha_ingreso": hoy_co().strftime("%Y-%m-%d"),
+                }
+                ok, err = insertar_sb("personal", fila_p)
+                if ok:
+                    cargar_todo(False)
+                    st.session_state["flash_msg"] = (
+                        "success",
+                        f"✅ Trabajador **{nom_ok}** creado en **{ciu_in}** (PIN: `{pin_ok}`). Ya aparece listo en la matriz para programarle turno.",
+                    )
+                    st.rerun()
+                else:
+                    st.error(f"Error al crear trabajador: {err}")
+
+
+@st.dialog("🔄 Retirar / Inactivar o Reactivar Trabajador", width="medium")
+def dialogo_gestion_estado_trabajador():
+    st.caption(
+        "Retira un colaborador conservando intactos sus históricos, o reactívalo si regresa a trabajar a SERGEM."
+    )
+    df_p_all = st.session_state.get("df_personal", pd.DataFrame())
+    df_p_zona = filtrar_df_por_alcance_usuario(df_p_all, col_ciudad="ciudad", col_cenco=None)
+    df_c_zona = filtrar_df_por_alcance_usuario(st.session_state.get("df_cencos", pd.DataFrame()), col_ciudad="ciudad", col_cenco="cenco")
+    df_m_all = st.session_state.get("df_malla", pd.DataFrame())
+
+    if df_p_all.empty:
+        st.info("No hay personal cargado en la base maestra.")
+        return
+
+    cols_pers_db = set(df_p_all.columns.tolist())
+
+    modo_est = st.radio(
+        "Selecciona la operación:",
+        ["🚪 Retirar / Inactivar Trabajador", "✅ Reactivar Trabajador (Reingreso)"],
+        horizontal=True,
+        key="rad_gest_estado_trab",
+    )
+
+    if modo_est.startswith("🚪"):
+        activos = df_p_zona[df_p_zona["estado"] == "Activo"].sort_values(by="nombre_completo") if not df_p_zona.empty else pd.DataFrame()
+        if activos.empty:
+            st.info("No hay colaboradores activos disponibles en tu regional para retirar.")
+            return
+
+        ops_act = {
+            f"{r['nombre_completo']} ({_limpiar_txt(r['cedula'])} — {r.get('ciudad', '')})": r
+            for _, r in activos.iterrows()
+        }
+        sel_ret_lbl = st.selectbox("👷 Colaborador activo a retirar / inactivar:", list(ops_act.keys()), key="sel_trab_ret")
+        r_ret = ops_act[sel_ret_lbl]
+        ced_ret = _limpiar_txt(r_ret["cedula"])
+        nom_ret = _limpiar_txt(r_ret["nombre_completo"])
+
+        c1, c2 = st.columns(2)
+        nuevo_estado = c1.selectbox("Estado final:", ESTADOS_RETIRO, key="sel_est_ret")
+        fecha_corte = c2.date_input("Fecha de retiro / corte:", value=hoy_co(), key="dt_corte_ret")
+        limpiar_malla_futura = st.checkbox(
+            "🧹 Eliminar turnos futuros programados en malla desde esta fecha en adelante (protege históricos y cortes congelados)",
+            value=True,
+            key="chk_limpiar_malla_ret",
+        )
+
+        st.info(
+            f"🔒 Al confirmar, **{nom_ret}** (`{ced_ret}`) pasará a estado **{nuevo_estado}** y no podrá registrar nuevos turnos. "
+            "Todas sus marcaciones anteriores y liquidaciones quedan 100% protegidas."
+        )
+
+        if st.button("🔒 Confirmar Retiro / Inactivación", type="primary", use_container_width=True, key="btn_conf_ret_trab"):
+            campos_upd = {"estado": nuevo_estado}
+            if "fecha_retiro" in cols_pers_db:
+                campos_upd["fecha_retiro"] = fecha_corte.strftime("%Y-%m-%d")
+            elif "fecha_corte" in cols_pers_db:
+                campos_upd["fecha_corte"] = fecha_corte.strftime("%Y-%m-%d")
+
+            ok, err = actualizar_personal_sb(ced_ret, campos_upd)
+            if ok:
+                msg_extra = ""
+                if limpiar_malla_futura and not df_m_all.empty:
+                    f_cut_str = fecha_corte.strftime("%Y-%m-%d")
+                    df_mf = df_m_all[
+                        (df_m_all["cedula"].astype(str).str.strip() == ced_ret)
+                        & (df_m_all["fecha"].astype(str).str[:10] >= f_cut_str)
+                    ]
+                    fechas_del = sorted({
+                        str(fs)[:10]
+                        for fs in df_mf["fecha"].tolist()
+                        if not es_fecha_congelada(str(fs)[:10])
+                    })
+                    if fechas_del:
+                        ok_d, _ = eliminar_malla_rango_sb(ced_ret, fechas_del, bloque=None)
+                        if ok_d:
+                            msg_extra = f" Se limpiaron {len(fechas_del)} día(s) futuro(s) de la malla."
+
+                cargar_todo(False)
+                st.session_state["flash_msg"] = (
+                    "warning",
+                    f"🔒 **{nom_ret}** marcado como **{nuevo_estado}** con corte al **{fecha_corte.strftime('%Y-%m-%d')}**.{msg_extra}",
+                )
+                st.rerun()
+            else:
+                st.error(f"Error al actualizar estado: {err}")
+
+    else:
+        # En reingreso permitimos buscar entre todos los retirados/inactivos (incluso si antes estaba en otra regional)
+        inactivos = df_p_all[df_p_all["estado"] != "Activo"].sort_values(by="nombre_completo")
+        if inactivos.empty:
+            st.info("No hay colaboradores retirados o inactivos para reactivar en este momento.")
+            return
+
+        ops_inact = {
+            f"{r['nombre_completo']} ({_limpiar_txt(r['cedula'])} — {r.get('ciudad', '')} | {r.get('estado', '')})": r
+            for _, r in inactivos.iterrows()
+        }
+        sel_re_lbl = st.selectbox("👷 Selecciona el colaborador a reactivar:", list(ops_inact.keys()), key="sel_trab_reing")
+        r_re = ops_inact[sel_re_lbl]
+        ced_re = _limpiar_txt(r_re["cedula"])
+        nom_re = _limpiar_txt(r_re["nombre_completo"])
+
+        ciudades_disp = obtener_ciudades_formulario()
+        ciu_prev = _limpiar_txt(r_re.get("ciudad")).upper()
+        idx_ciu = ciudades_disp.index(ciu_prev) if ciu_prev in ciudades_disp else 0
+
+        veh_prev = _limpiar_txt(r_re.get("vehiculo"))
+        idx_veh = VEHICULOS_CATALOGO.index(veh_prev) if veh_prev in VEHICULOS_CATALOGO else 0
+
+        vinc_opts = ["Fijo / Planta", "Prestación de Servicios"]
+        vinc_prev = _limpiar_txt(r_re.get("vinculacion"))
+        idx_vinc = vinc_opts.index(vinc_prev) if vinc_prev in vinc_opts else 0
+
+        ops_lugar = {"(Sin CENCO base fijo / Supernumerario)": ""}
+        if not df_c_zona.empty:
+            for _, rc in df_c_zona.sort_values(by=["ciudad", "empresa_cliente", "punto_venta"]).iterrows():
+                cc_val = _limpiar_txt(rc["cenco"])
+                ops_lugar[f"{cc_val} | {rc['empresa_cliente']} - {rc['punto_venta']} ({rc['ciudad']})"] = cc_val
+
+        cc_prev = _limpiar_txt(r_re.get("cenco_base"))
+        lugar_lbls = list(ops_lugar.keys())
+        idx_lug = 0
+        if cc_prev:
+            for i, lbl in enumerate(lugar_lbls):
+                if ops_lugar[lbl] == cc_prev:
+                    idx_lug = i
+                    break
+
+        with st.form("f_modal_reactivar_trabajador"):
+            r1, r2 = st.columns(2)
+            ciu_re = r1.selectbox("Ciudad / Regional de reingreso *:", ciudades_disp, index=idx_ciu)
+            veh_re = r2.selectbox("Vehículo *:", VEHICULOS_CATALOGO, index=idx_veh)
+
+            lugar_re = st.selectbox("📍 Lugar donde va a trabajar (Cliente / CENCO):", lugar_lbls, index=idx_lug)
+
+            r3, r4, r5 = st.columns(3)
+            cel_re = r3.text_input("Celular:", value=_limpiar_txt(r_re.get("celular")))
+            pla_re = r4.text_input("Placa:", value=_limpiar_txt(r_re.get("placa")))
+            vinc_re = r5.selectbox("Vinculación:", vinc_opts, index=idx_vinc)
+
+            r6, r7 = st.columns(2)
+            f_reingreso = r6.date_input("Fecha de reingreso:", value=hoy_co())
+            pin_re = r7.text_input("PIN de acceso:", value=_limpiar_txt(r_re.get("pin")) or ced_re[-4:].zfill(4), max_chars=6)
+
+            if st.form_submit_button("✅ Confirmar Reactivación (Reingreso)", type="primary", use_container_width=True):
+                pin_ok = ("".join(ch for ch in _limpiar_txt(pin_re) if ch.isdigit()) or ced_re[-4:]).zfill(4)
+                cel_ok = "".join(ch for ch in _limpiar_txt(cel_re) if ch.isdigit())
+                pla_ok = "".join(ch for ch in _limpiar_txt(pla_re).upper() if ch.isalnum())
+
+                campos_re = {
+                    "estado": "Activo",
+                    "ciudad": ciu_re,
+                    "vehiculo": veh_re,
+                    "vinculacion": vinc_re,
+                    "cenco_base": ops_lugar[lugar_re] or None,
+                    "celular": cel_ok or None,
+                    "placa": pla_ok or None,
+                    "pin": pin_ok,
+                }
+                if "fecha_ingreso" in cols_pers_db:
+                    campos_re["fecha_ingreso"] = f_reingreso.strftime("%Y-%m-%d")
+                if "fecha_retiro" in cols_pers_db:
+                    campos_re["fecha_retiro"] = None
+                if "fecha_corte" in cols_pers_db:
+                    campos_re["fecha_corte"] = None
+
+                ok, err = actualizar_personal_sb(ced_re, campos_re)
+                if ok:
+                    cargar_todo(False)
+                    st.session_state["flash_msg"] = (
+                        "success",
+                        f"✅ **{nom_re}** reactivado exitosamente en **{ciu_re}** (PIN: `{pin_ok}`). Ya puede volver a programarse en la matriz.",
+                    )
+                    st.rerun()
+                else:
+                    st.error(f"Error al reactivar colaborador: {err}")
+
+
+@st.dialog("🏢 Registrar Nuevo Cliente / Punto de Venta (CENCO)", width="medium")
+def dialogo_nuevo_cliente():
+    st.caption("Crea un nuevo cliente o punto de venta (CENCO) en tu regional para asignarlo en la malla de turnos.")
+    ciudades_disp = obtener_ciudades_formulario()
+    df_c_all = st.session_state.get("df_cencos", pd.DataFrame())
+    rol_act = _limpiar_txt(st.session_state.auth.get("rol")).lower()
+
+    with st.form("f_modal_nuevo_cliente"):
+        emp_in = st.text_input("Nombre Completo del Cliente / Empresa *:", placeholder="Ej. Almacenes Éxito, Constructora Bolívar, BIOS...")
+        c1, c2 = st.columns([1, 1.5])
+        cc_in = c1.text_input("Código CENCO *:", placeholder="Ej. 4305 o BOL-MED")
+        pv_in = c2.text_input("Punto de Venta / Sede / Obra *:", placeholder="Ej. Éxito Chapinero o Edificio Norte")
+
+        c3, c4 = st.columns(2)
+        ciu_in = c3.selectbox("Ciudad / Municipio *:", ciudades_disp)
+        veh_in = c4.selectbox("Vehículo principal *:", VEHICULOS_CATALOGO)
+
+        if rol_act != "admin_sergem":
+            st.caption("ℹ️ Las tarifas comerciales del nuevo CENCO quedarán en `$0` para que Dirección Administrativa las configure luego en su módulo.")
+
+        if st.form_submit_button("💾 Guardar Cliente / CENCO", type="primary", use_container_width=True):
+            emp_ok = " ".join(_limpiar_txt(emp_in).split())
+            cc_ok = _limpiar_txt(cc_in).upper()
+            pv_ok = " ".join(_limpiar_txt(pv_in).split()).upper()
+            if not emp_ok or not cc_ok or not pv_ok:
+                st.error("Completa Nombre del Cliente, Código CENCO y Punto de Venta / Sede.")
+            elif not df_c_all.empty and cc_ok in set(df_c_all["cenco"].apply(lambda x: _limpiar_txt(x).upper()).tolist()):
+                st.error(f"⚠️ El código CENCO **{cc_ok}** ya existe en la base maestra. Verifica el código o consulta con Administración.")
+            else:
+                fila_c = {
+                    "empresa_cliente": emp_ok,
+                    "cenco": cc_ok,
+                    "punto_venta": pv_ok,
+                    "ciudad": ciu_in,
+                    "vehiculo": veh_in,
+                    "tarifa_dia": 0.0,
+                    "valor_hora_extra": 0.0,
+                    "tarifa_fija_dom_fest": 0.0,
+                    "valor_hora_recargo_df": 0.0,
+                    "valor_hora_base": 0.0,
+                    "estado": "Activo",
+                }
+                ok, err = insertar_sb("cencos_tarifas", fila_c)
+                if ok:
+                    cargar_todo(False)
+                    st.session_state["flash_msg"] = (
+                        "success",
+                        f"✅ Cliente **{emp_ok}** — **{pv_ok}** (CENCO `{cc_ok}`, {ciu_in}) creado y habilitado para programación.",
+                    )
+                    st.rerun()
+                else:
+                    st.error(f"Error al crear cliente/CENCO: {err}")
+
+
 # ==============================================================================
 # 6. PANTALLA DE LOGIN
 # ==============================================================================
@@ -1637,7 +2015,7 @@ def render_login():
                     if m.empty:
                         st.error("Cédula o PIN incorrectos.")
                     elif str(m.iloc[0].get("estado", "Activo")) != "Activo":
-                        st.warning("El colaborador no está Activo.")
+                        st.warning("El colaborador figura como Liquidado / Inactivo y no puede registrar turnos.")
                     else:
                         r = m.iloc[0]
                         st.session_state.auth = {
@@ -2091,6 +2469,7 @@ def render_tab_malla():
         st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
         st.session_state.modo_compacto = st.toggle("🖥️ Expandir vista", value=st.session_state.modo_compacto)
 
+    # Fila de filtros: ADMIN tiene selector adicional por Jefe de Zona
     if rol_actual == "admin_sergem":
         cf0, cf1, cf2, cf3, cf4 = st.columns([1.1, 1.0, 0.95, 1.3, 1.05])
         jefes_opts = ["Todos"] + JEFES_ZONA_LISTA + ["Sin asignar"]
@@ -2221,6 +2600,15 @@ def render_tab_malla():
             st.dataframe(df_comp, use_container_width=True, hide_index=True)
 
     with sub_disp:
+        cd_b1, cd_b2, cd_b3, cd_b4 = st.columns([1.15, 1.3, 1.25, 1.5])
+        if cd_b1.button("👤 + Nuevo Trabajador", type="primary", use_container_width=True, key="btn_disp_new_trab"):
+            dialogo_nuevo_trabajador()
+        if cd_b2.button("🔄 Retirar / Reactivar", use_container_width=True, key="btn_disp_ret_reing"):
+            dialogo_gestion_estado_trabajador()
+        if cd_b3.button("🏢 + Nuevo Cliente / CENCO", use_container_width=True, key="btn_disp_new_cli"):
+            dialogo_nuevo_cliente()
+        cd_b4.caption("Gestiona ingresos, retiros, reingresos o nuevos clientes sin salir de la malla.")
+        st.divider()
         c_d1, c_d2 = st.columns([1.2, 2.2])
         f_check = c_d1.date_input("🔎 Consultar personal disponible el día:", value=hoy)
         f_chk_s = f_check.strftime("%Y-%m-%d")
@@ -2400,7 +2788,7 @@ def render_tab_prefactura(modo_auditor: bool = False):
 
 
 # ==============================================================================
-# 10. MARCACIONES DIARIAS, DIGITACIÓN RÁPIDA, NÓMINA, USUARIOS Y TARIFAS
+# 10. MARCACIONES DIARIAS, DIGITACIÓN RÁPIDA, ALTAS ZONA, NÓMINA, USUARIOS, TARIFAS
 # ==============================================================================
 def render_tab_marcaciones():
     mostrar_flash()
@@ -2604,6 +2992,64 @@ def render_tab_digitacion_rapida():
                         st.error(f"Error: {err}")
 
 
+def render_tab_altas_zona():
+    """Módulo operativo simple para que los Jefes de Zona gestionen ingresos, retiros, reingresos y clientes de su regional."""
+    mostrar_flash()
+    st.subheader("➕ Gestión Operativa de Mi Regional (Personal y Clientes)")
+    st.caption(
+        "Registra nuevos trabajadores, retira o reactiva personal (reingresos) y crea nuevos clientes/CENCOs de tu zona. "
+        "Todo se sincroniza al instante con la Matriz de Turnos y Digitación Rápida."
+    )
+
+    ca1, ca2, ca3, _ = st.columns([1.25, 1.35, 1.35, 0.8])
+    if ca1.button("👤 Registrar Nuevo Trabajador", type="primary", use_container_width=True, key="btn_tab_new_trab"):
+        dialogo_nuevo_trabajador()
+    if ca2.button("🔄 Retirar / Reactivar Trabajador", use_container_width=True, key="btn_tab_ret_reing"):
+        dialogo_gestion_estado_trabajador()
+    if ca3.button("🏢 Registrar Nuevo Cliente / CENCO", type="primary", use_container_width=True, key="btn_tab_new_cli"):
+        dialogo_nuevo_cliente()
+
+    st.divider()
+    col_p_z, col_c_z = st.columns([1.3, 1.0])
+
+    with col_p_z:
+        st.markdown("### 👷 Personal de Mi Regional")
+        df_pz = filtrar_df_por_alcance_usuario(st.session_state.get("df_personal", pd.DataFrame()), col_ciudad="ciudad", col_cenco=None)
+        if not df_pz.empty:
+            fp1, fp2 = st.columns([1.4, 1.0])
+            busq_pz = fp1.text_input("🔎 Buscar trabajador por nombre o cédula:", key="altas_busq_p").strip().lower()
+            est_pz = fp2.selectbox("Estado:", ["Todos", "Activo", "Liquidado / Retirado", "Inactivo"], key="altas_est_p")
+            if est_pz != "Todos":
+                df_pz = df_pz[df_pz["estado"] == est_pz]
+            if busq_pz:
+                df_pz = df_pz[
+                    df_pz["nombre_completo"].astype(str).str.lower().str.contains(busq_pz, na=False)
+                    | df_pz["cedula"].astype(str).str.lower().str.contains(busq_pz, na=False)
+                ]
+            cols_pz = [c for c in ["cedula", "nombre_completo", "ciudad", "vehiculo", "celular", "placa", "cenco_base", "estado"] if c in df_pz.columns]
+            st.caption(f"Mostrando **{len(df_pz)}** colaborador(es) en tu regional.")
+            st.dataframe(df_pz[cols_pz].sort_values(by=["estado", "ciudad", "nombre_completo"]), use_container_width=True, hide_index=True)
+        else:
+            st.info("Aún no hay personal registrado en tu regional.")
+
+    with col_c_z:
+        st.markdown("### 🏢 Clientes y CENCOs de Mi Regional")
+        df_cz = filtrar_df_por_alcance_usuario(st.session_state.get("df_cencos", pd.DataFrame()), col_ciudad="ciudad", col_cenco="cenco")
+        if not df_cz.empty:
+            busq_cz = st.text_input("🔎 Buscar cliente, CENCO o sede:", key="altas_busq_c").strip().lower()
+            if busq_cz:
+                df_cz = df_cz[
+                    df_cz["empresa_cliente"].astype(str).str.lower().str.contains(busq_cz, na=False)
+                    | df_cz["cenco"].astype(str).str.lower().str.contains(busq_cz, na=False)
+                    | df_cz["punto_venta"].astype(str).str.lower().str.contains(busq_cz, na=False)
+                ]
+            cols_cz = [c for c in ["cenco", "empresa_cliente", "punto_venta", "ciudad", "vehiculo", "estado"] if c in df_cz.columns]
+            st.caption(f"Total en tu regional: **{len(df_cz)}** punto(s) / CENCO(s).")
+            st.dataframe(df_cz[cols_cz].sort_values(by=["ciudad", "empresa_cliente", "punto_venta"]), use_container_width=True, hide_index=True)
+        else:
+            st.info("Aún no hay clientes/CENCOs registrados en tu regional.")
+
+
 def render_tab_nomina_estadistica():
     st.subheader("💼 Nómina Interna SERGEM (Totalizado + Al Detalle) y Estadística")
     df_r = st.session_state.get("df_registros", pd.DataFrame()).copy()
@@ -2663,6 +3109,14 @@ def render_tab_personal_y_usuarios():
     mostrar_flash()
     st.subheader("👥 Personal Operativo y Usuarios del Sistema")
 
+    ba_p1, ba_p2, ba_p3, _ = st.columns([1.2, 1.35, 1.3, 0.9])
+    if ba_p1.button("👤 + Nuevo Trabajador", type="primary", use_container_width=True, key="btn_adm_new_trab"):
+        dialogo_nuevo_trabajador()
+    if ba_p2.button("🔄 Retirar / Reactivar Trabajador", use_container_width=True, key="btn_adm_ret_reing"):
+        dialogo_gestion_estado_trabajador()
+    if ba_p3.button("🏢 + Nuevo Cliente / CENCO", use_container_width=True, key="btn_adm_new_cli"):
+        dialogo_nuevo_cliente()
+
     with st.expander("🔑 Usuarios del Sistema (`usuarios_sistema`: Admin, Jefes de Zona, Encargados de Punto, Auditores)", expanded=True):
         df_u = st.session_state.get("df_usuarios", pd.DataFrame())
         ed_ver = st.session_state.get("ed_ver", 0)
@@ -2721,7 +3175,7 @@ def render_tab_personal_y_usuarios():
             p8, p9, p10 = st.columns(3)
             vinc_p = p8.selectbox("Vinculación:", ["Fijo / Planta", "Prestación de Servicios"])
             cc_p = p9.text_input("CENCO Base:")
-            est_p = p10.selectbox("Estado:", ["Activo", "Liquidado / Retirado"])
+            est_p = p10.selectbox("Estado:", ["Activo", "Liquidado / Retirado", "Inactivo"])
             if st.form_submit_button("💾 Guardar / Actualizar Colaborador", type="primary", use_container_width=True):
                 ced_ok = _limpiar_txt(ced_p.replace(".", ""))
                 nom_ok = _limpiar_txt(nom_p).upper()
@@ -2752,13 +3206,16 @@ def render_tab_personal_y_usuarios():
     df_p_all = st.session_state.get("df_personal", pd.DataFrame()).copy()
     if not df_p_all.empty:
         df_p_all["jefe_zona"] = df_p_all["ciudad"].apply(resolver_jefe_zona_por_ciudad)
-        fp1, fp2, fp3 = st.columns([1.2, 1.1, 1.6])
+        fp1, fp2, fp3, fp4 = st.columns([1.1, 1.0, 1.0, 1.4])
         f_j_p = fp1.selectbox("👔 Jefe de Zona:", ["Todos"] + JEFES_ZONA_LISTA + ["Sin asignar"], key="pers_f_jefe")
         df_pv = filtrar_df_por_jefe_sel(df_p_all, f_j_p, col_ciudad="ciudad")
         f_c_p = fp2.selectbox("📍 Ciudad:", ["Todas"] + sorted(df_pv["ciudad"].dropna().astype(str).unique().tolist()), key="pers_f_ciu")
-        f_b_p = fp3.text_input("🔎 Buscar por Nombre / Cédula:", key="pers_f_busq").strip().lower()
+        f_e_p = fp3.selectbox("📋 Estado:", ["Todos", "Activo", "Liquidado / Retirado", "Inactivo"], key="pers_f_est")
+        f_b_p = fp4.text_input("🔎 Buscar por Nombre / Cédula:", key="pers_f_busq").strip().lower()
         if f_c_p != "Todas":
             df_pv = df_pv[df_pv["ciudad"] == f_c_p]
+        if f_e_p != "Todos":
+            df_pv = df_pv[df_pv["estado"] == f_e_p]
         if f_b_p:
             df_pv = df_pv[
                 df_pv["nombre_completo"].astype(str).str.lower().str.contains(f_b_p, na=False)
@@ -2898,10 +3355,11 @@ else:
             st.dataframe(df_bit.sort_values(by="fecha", ascending=False) if not df_bit.empty else df_bit, use_container_width=True, hide_index=True)
 
     elif rol_actual == "jefe_zona":
-        t1, t2, t3 = st.tabs([
+        t1, t2, t3, t4 = st.tabs([
             "🗓️ 1. Matriz de Turnos",
             "✅ 2. Marcaciones Diarias",
             "⚡ 3. Digitación Rápida",
+            "➕ 4. Mi Personal y Clientes",
         ])
         with t1:
             render_tab_malla()
@@ -2909,6 +3367,8 @@ else:
             render_tab_marcaciones()
         with t3:
             render_tab_digitacion_rapida()
+        with t4:
+            render_tab_altas_zona()
 
     else:
         if not st.session_state.modo_compacto:
