@@ -12,6 +12,12 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from supabase import Client, create_client
 
+from trazabilidad import (
+    construir_evento_trazabilidad,
+    insertar_trazabilidad_lote,
+    render_tab_trazabilidad,
+)
+
 # ==============================================================================
 # 1. CONFIGURACIÓN GLOBAL, BRANDING SERGEM, HORA COLOMBIA Y MAPA DE ZONAS
 # ==============================================================================
@@ -632,7 +638,7 @@ def render_header(mostrar_badges: bool = True):
 
 
 # ==============================================================================
-# 3. CONEXIÓN A SUPABASE Y PERSISTENCIA DE SESIÓN EN URL
+# 3. CONEXIÓN A SUPABASE, TRAZABILIDAD Y PERSISTENCIA DE SESIÓN EN URL
 # ==============================================================================
 @st.cache_resource
 def obtener_sb() -> Client | None:
@@ -730,6 +736,54 @@ def actualizar_registro_sb(id_reg: str, campos: dict) -> tuple[bool, str]:
         return True, "OK"
     except Exception as exc:
         return False, str(exc)
+
+
+def log_traza(
+    modulo: str,
+    accion: str,
+    descripcion: str,
+    tabla_afectada: str | None = None,
+    registro_id: str | None = None,
+    ciudad: str | None = None,
+    jefe_zona: str | None = None,
+    detalle_anterior=None,
+    detalle_nuevo=None,
+    auth_override: dict | None = None,
+):
+    """Registra un evento individual en trazabilidad_operacion sin interrumpir el flujo."""
+    ev = construir_evento_trazabilidad(
+        auth=auth_override or st.session_state.get("auth", {}),
+        ahora_dt=ahora_co(),
+        resolver_jefe_fn=resolver_jefe_zona_por_ciudad,
+        modulo=modulo,
+        accion=accion,
+        descripcion=descripcion,
+        tabla_afectada=tabla_afectada,
+        registro_id=registro_id,
+        ciudad=ciudad,
+        jefe_zona=jefe_zona,
+        detalle_anterior=detalle_anterior,
+        detalle_nuevo=detalle_nuevo,
+    )
+    insertar_trazabilidad_lote(obtener_sb(), [ev])
+
+
+def log_traza_lote(eventos_params: list[dict]):
+    """Registra varios eventos en un solo INSERT batch a Supabase."""
+    if not eventos_params:
+        return
+    auth_act = st.session_state.get("auth", {})
+    ahora_act = ahora_co()
+    filas_ev = [
+        construir_evento_trazabilidad(
+            auth=auth_act,
+            ahora_dt=ahora_act,
+            resolver_jefe_fn=resolver_jefe_zona_por_ciudad,
+            **ep,
+        )
+        for ep in eventos_params
+    ]
+    insertar_trazabilidad_lote(obtener_sb(), filas_ev)
 
 
 def cargar_todo(mostrar_toast: bool = False):
@@ -1503,6 +1557,33 @@ def dialogo_editar_celda(cedula_ini: str | None = None, fecha_ini_str: str | Non
                     })
                 ok, err = upsert_sb("malla_programacion", filas, on_conflict="fecha,cedula,bloque")
                 if ok:
+                    ciu_log = _limpiar_txt(ciu_in).upper() or ciu_pers
+                    pv_log = _limpiar_txt(pv_in) or ciu_pers
+                    log_traza(
+                        modulo="Malla de Turnos",
+                        accion="PROGRAMAR_MALLA",
+                        tabla_afectada="malla_programacion",
+                        registro_id=ced_sel,
+                        ciudad=ciu_log,
+                        descripcion=(
+                            f"Programó {tipo_nov} para {nom_sel} ({ced_sel}) en {len(filas)} día(s) "
+                            f"({fechas_aplicar[0]} a {fechas_aplicar[-1]}) | Sede: {pv_log}"
+                        ),
+                        detalle_nuevo={
+                            "cedula": ced_sel,
+                            "mensajero": nom_sel,
+                            "tipo_novedad": tipo_nov,
+                            "bloque": int(bloque_sel),
+                            "fechas": fechas_aplicar,
+                            "hora_inicio": h_ini_sel.strftime("%H:%M") if h_ini_sel else None,
+                            "hora_fin": h_fin_sel.strftime("%H:%M") if h_fin_sel else None,
+                            "empresa_cliente": _limpiar_txt(emp_in) or "Grupo Éxito",
+                            "cenco": _limpiar_txt(cc_in) or cc_pers,
+                            "punto_venta": pv_log,
+                            "ciudad": ciu_log,
+                            "observacion": _limpiar_txt(obs_in),
+                        },
+                    )
                     cargar_todo(False)
                     st.session_state["flash_msg"] = ("success", f"✅ Programación aplicada ({tipo_nov}) para {nom_sel} en {len(filas)} día(s).")
                     st.rerun()
@@ -1519,6 +1600,23 @@ def dialogo_editar_celda(cedula_ini: str | None = None, fecha_ini_str: str | Non
             else:
                 ok, err = eliminar_malla_rango_sb(ced_sel, fechas_aplicar, bloque=int(bloque_sel))
                 if ok:
+                    log_traza(
+                        modulo="Malla de Turnos",
+                        accion="ELIMINAR_MALLA",
+                        tabla_afectada="malla_programacion",
+                        registro_id=ced_sel,
+                        ciudad=ciu_pers,
+                        descripcion=(
+                            f"Eliminó programación (bloque {int(bloque_sel)}) de {nom_sel} ({ced_sel}) "
+                            f"en {len(fechas_aplicar)} día(s) ({fechas_aplicar[0]} a {fechas_aplicar[-1]})"
+                        ),
+                        detalle_anterior={
+                            "cedula": ced_sel,
+                            "mensajero": nom_sel,
+                            "bloque": int(bloque_sel),
+                            "fechas_eliminadas": fechas_aplicar,
+                        },
+                    )
                     cargar_todo(False)
                     st.session_state["flash_msg"] = ("warning", f"🗑️ Se eliminó la programación de {nom_sel} en {len(fechas_aplicar)} día(s).")
                     st.rerun()
@@ -1542,6 +1640,7 @@ def dialogo_clonar_semana(ciudad_default: str, jefe_default: str = "Todos"):
     f_dest = c2.date_input("Lunes semana DESTINO:", value=lunes_act)
 
     rol_act = _limpiar_txt(st.session_state.auth.get("rol")).lower()
+    jefe_clon = "Todos"
     if rol_act == "admin_sergem":
         j_opts = ["Todos"] + JEFES_ZONA_LISTA + ["Sin asignar"]
         idx_j = j_opts.index(jefe_default) if jefe_default in j_opts else 0
@@ -1600,6 +1699,23 @@ def dialogo_clonar_semana(ciudad_default: str, jefe_default: str = "Todos"):
 
         ok, err = upsert_sb("malla_programacion", filas_new, on_conflict="fecha,cedula,bloque")
         if ok:
+            log_traza(
+                modulo="Malla de Turnos",
+                accion="CLONAR_SEMANA",
+                tabla_afectada="malla_programacion",
+                registro_id=f"{f_orig}->{f_dest}",
+                ciudad=ciu_clon if ciu_clon != "Todas" else None,
+                jefe_zona=jefe_clon if jefe_clon != "Todos" else None,
+                descripcion=f"Clonó {len(filas_new)} registro(s) de semana {f_orig} hacia {f_dest} (Ciudad: {ciu_clon})",
+                detalle_nuevo={
+                    "origen": str(f_orig),
+                    "destino": str(f_dest),
+                    "jefe_zona_filtro": jefe_clon,
+                    "ciudad": ciu_clon,
+                    "solo_turnos": solo_turnos,
+                    "cantidad_filas": len(filas_new),
+                },
+            )
             cargar_todo(False)
             st.session_state["flash_msg"] = ("success", f"✅ Semana clonada: {len(filas_new)} turnos/descansos generados.")
             st.rerun()
@@ -1662,6 +1778,33 @@ def dialogo_permuta():
         ]
         ok, err = upsert_sb("malla_programacion", filas_sw, on_conflict="fecha,cedula,bloque")
         if ok:
+            log_traza(
+                modulo="Malla de Turnos",
+                accion="PERMUTA",
+                tabla_afectada="malla_programacion",
+                registro_id=f"{f_str}:{_limpiar_txt(p1['cedula'])}<->{_limpiar_txt(p2['cedula'])}",
+                ciudad=_limpiar_txt(p1["ciudad"]).upper(),
+                descripcion=f"Intercambió turno el {f_str}: {p1['mensajero']} <-> {p2['mensajero']}",
+                detalle_anterior={
+                    "colaborador_a": {
+                        "cedula": _limpiar_txt(p1["cedula"]),
+                        "mensajero": _limpiar_txt(p1["mensajero"]),
+                        "punto_venta": _limpiar_txt(p1["punto_venta"]),
+                        "inicio": _limpiar_txt(p1.get("hora_prog_inicio")),
+                        "fin": _limpiar_txt(p1.get("hora_prog_fin")),
+                        "novedad": _limpiar_txt(p1.get("tipo_novedad")),
+                    },
+                    "colaborador_b": {
+                        "cedula": _limpiar_txt(p2["cedula"]),
+                        "mensajero": _limpiar_txt(p2["mensajero"]),
+                        "punto_venta": _limpiar_txt(p2["punto_venta"]),
+                        "inicio": _limpiar_txt(p2.get("hora_prog_inicio")),
+                        "fin": _limpiar_txt(p2.get("hora_prog_fin")),
+                        "novedad": _limpiar_txt(p2.get("tipo_novedad")),
+                    },
+                },
+                detalle_nuevo={"fecha": f_str, "nota": nota},
+            )
             cargar_todo(False)
             st.session_state["flash_msg"] = ("success", f"🔄 Permuta aplicada exitosamente para el {f_str}.")
             st.rerun()
@@ -1739,6 +1882,15 @@ def dialogo_nuevo_trabajador():
                 }
                 ok, err = insertar_sb("personal", fila_p)
                 if ok:
+                    log_traza(
+                        modulo="Personal",
+                        accion="CREAR_PERSONAL",
+                        tabla_afectada="personal",
+                        registro_id=ced_ok,
+                        ciudad=ciu_in,
+                        descripcion=f"Creó colaborador {nom_ok} ({ced_ok}) en {ciu_in} | Vehículo: {veh_in} | CENCO: {cc_sel or 'Supernumerario'}",
+                        detalle_nuevo={k: v for k, v in fila_p.items() if k != "pin"},
+                    )
                     cargar_todo(False)
                     st.session_state["flash_msg"] = (
                         "success",
@@ -1811,6 +1963,7 @@ def dialogo_gestion_estado_trabajador():
             ok, err = actualizar_personal_sb(ced_ret, campos_upd)
             if ok:
                 msg_extra = ""
+                fechas_del = []
                 if limpiar_malla_futura and not df_m_all.empty:
                     f_cut_str = fecha_corte.strftime("%Y-%m-%d")
                     df_mf = df_m_all[
@@ -1827,6 +1980,16 @@ def dialogo_gestion_estado_trabajador():
                         if ok_d:
                             msg_extra = f" Se limpiaron {len(fechas_del)} día(s) futuro(s) de la malla."
 
+                log_traza(
+                    modulo="Personal",
+                    accion="RETIRAR_PERSONAL",
+                    tabla_afectada="personal",
+                    registro_id=ced_ret,
+                    ciudad=_limpiar_txt(r_ret.get("ciudad")).upper(),
+                    descripcion=f"Marcó a {nom_ret} ({ced_ret}) como {nuevo_estado} con corte al {fecha_corte.strftime('%Y-%m-%d')}.{msg_extra}",
+                    detalle_anterior={"estado": _limpiar_txt(r_ret.get("estado"))},
+                    detalle_nuevo={**campos_upd, "dias_malla_limpiados": len(fechas_del)},
+                )
                 cargar_todo(False)
                 st.session_state["flash_msg"] = (
                     "warning",
@@ -1837,7 +2000,6 @@ def dialogo_gestion_estado_trabajador():
                 st.error(f"Error al actualizar estado: {err}")
 
     else:
-        # En reingreso permitimos buscar entre todos los retirados/inactivos (incluso si antes estaba en otra regional)
         inactivos = df_p_all[df_p_all["estado"] != "Activo"].sort_values(by="nombre_completo")
         if inactivos.empty:
             st.info("No hay colaboradores retirados o inactivos para reactivar en este momento.")
@@ -1918,6 +2080,20 @@ def dialogo_gestion_estado_trabajador():
 
                 ok, err = actualizar_personal_sb(ced_re, campos_re)
                 if ok:
+                    log_traza(
+                        modulo="Personal",
+                        accion="REACTIVAR_PERSONAL",
+                        tabla_afectada="personal",
+                        registro_id=ced_re,
+                        ciudad=ciu_re,
+                        descripcion=f"Reactivó por reingreso a {nom_re} ({ced_re}) en {ciu_re} | Vehículo: {veh_re}",
+                        detalle_anterior={
+                            "estado": _limpiar_txt(r_re.get("estado")),
+                            "ciudad": _limpiar_txt(r_re.get("ciudad")),
+                            "cenco_base": _limpiar_txt(r_re.get("cenco_base")),
+                        },
+                        detalle_nuevo={k: v for k, v in campos_re.items() if k != "pin"},
+                    )
                     cargar_todo(False)
                     st.session_state["flash_msg"] = (
                         "success",
@@ -1972,6 +2148,15 @@ def dialogo_nuevo_cliente():
                 }
                 ok, err = insertar_sb("cencos_tarifas", fila_c)
                 if ok:
+                    log_traza(
+                        modulo="Clientes y Tarifas",
+                        accion="CREAR_CENCO",
+                        tabla_afectada="cencos_tarifas",
+                        registro_id=cc_ok,
+                        ciudad=ciu_in,
+                        descripcion=f"Creó cliente/CENCO {cc_ok} — {emp_ok} / {pv_ok} ({ciu_in})",
+                        detalle_nuevo=fila_c,
+                    )
                     cargar_todo(False)
                     st.session_state["flash_msg"] = (
                         "success",
@@ -2024,6 +2209,14 @@ def render_login():
                             "ciudad": r.get("ciudad", ""), "cenco": r.get("cenco_base", ""),
                         }
                         guardar_sesion_url(st.session_state.auth)
+                        log_traza(
+                            modulo="Sesión",
+                            accion="LOGIN",
+                            tabla_afectada="sesion",
+                            registro_id=st.session_state.auth["cedula"],
+                            ciudad=st.session_state.auth["ciudad"],
+                            descripcion=f"Inicio de sesión (mensajero) — {st.session_state.auth['nombre']}",
+                        )
                         st.rerun()
         else:
             with st.form("f_login_adm"):
@@ -2049,6 +2242,14 @@ def render_login():
                             "ciudad": r.get("ciudad_asignada", "Todas"), "cenco": r.get("cenco_asignado", "Todos"),
                         }
                         guardar_sesion_url(st.session_state.auth)
+                        log_traza(
+                            modulo="Sesión",
+                            accion="LOGIN",
+                            tabla_afectada="sesion",
+                            registro_id=st.session_state.auth["usuario"],
+                            ciudad=st.session_state.auth["ciudad"],
+                            descripcion=f"Inicio de sesión ({st.session_state.auth['rol']}) — {st.session_state.auth['nombre']}",
+                        )
                         st.rerun()
 
 
@@ -2177,6 +2378,15 @@ def render_vista_mensajero():
                                 }
                                 ok, err = insertar_sb("registros_diarios", fila)
                                 if ok:
+                                    log_traza(
+                                        modulo="Marcaciones",
+                                        accion="CREAR_MARCACION",
+                                        tabla_afectada="registros_diarios",
+                                        registro_id=id_reg,
+                                        ciudad=_limpiar_txt(b_sel["ciudad"]),
+                                        descripcion=f"Mensajero registró marcación {id_reg} el {f_str} en {b_sel['punto_venta']} ({calc['horas_netas']:.2f}h netas)",
+                                        detalle_nuevo=fila,
+                                    )
                                     cargar_todo(False)
                                     st.session_state["flash_msg"] = ("success", f"✅ Marcación {id_reg} guardada correctamente.")
                                     st.rerun()
@@ -2406,7 +2616,6 @@ def render_tab_malla():
     mostrar_flash()
     rol_actual = _limpiar_txt(st.session_state.auth.get("rol")).lower()
 
-    # Aislamiento estricto por Jefe de Zona (para admin_sergem devuelve todo sin recortar)
     df_m = filtrar_df_por_alcance_usuario(st.session_state.get("df_malla", pd.DataFrame()), col_ciudad="ciudad", col_cenco="cenco")
     df_p = filtrar_df_por_alcance_usuario(st.session_state.get("df_personal", pd.DataFrame()), col_ciudad="ciudad", col_cenco=None)
     df_r = filtrar_df_por_alcance_usuario(st.session_state.get("df_registros", pd.DataFrame()), col_ciudad="ciudad", col_cenco="cenco")
@@ -2469,7 +2678,6 @@ def render_tab_malla():
         st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
         st.session_state.modo_compacto = st.toggle("🖥️ Expandir vista", value=st.session_state.modo_compacto)
 
-    # Fila de filtros: ADMIN tiene selector adicional por Jefe de Zona
     if rol_actual == "admin_sergem":
         cf0, cf1, cf2, cf3, cf4 = st.columns([1.1, 1.0, 0.95, 1.3, 1.05])
         jefes_opts = ["Todos"] + JEFES_ZONA_LISTA + ["Sin asignar"]
@@ -2724,24 +2932,63 @@ def render_tab_prefactura(modo_auditor: bool = False):
             if not st.session_state.get("tabla_glosas_ok", False):
                 st.warning("Ejecuta el SQL de `prefactura_glosas` en Supabase para habilitar el guardado en línea.")
             else:
+                mapa_orig_g = {
+                    (_limpiar_txt(ro["Quincena"]), _limpiar_txt(ro["CENCO"]), _limpiar_txt(ro["Cédula"])): ro
+                    for _, ro in df_v.iterrows()
+                }
                 filas_g = []
+                eventos_g = []
                 for _, r in ed_pf.iterrows():
-                    if _limpiar_txt(r["Quincena"]) in cortes_cong:
+                    q_r = _limpiar_txt(r["Quincena"])
+                    if q_r in cortes_cong:
                         continue
+                    cc_r = _limpiar_txt(r["CENCO"])
+                    ced_r = _limpiar_txt(r["Cédula"])
+                    obs_n = _limpiar_txt(r["Observación Cliente"])
+                    resp_n = _limpiar_txt(r["Respuesta SERGEM"])
+                    est_n = _limpiar_txt(r["Estado Auditoría"]) or "Pendiente"
+
                     filas_g.append({
-                        "quincena": _limpiar_txt(r["Quincena"]),
-                        "cenco": _limpiar_txt(r["CENCO"]),
-                        "cedula": _limpiar_txt(r["Cédula"]),
-                        "obs_cliente": _limpiar_txt(r["Observación Cliente"]),
-                        "resp_sergem": _limpiar_txt(r["Respuesta SERGEM"]),
-                        "estado_auditoria": _limpiar_txt(r["Estado Auditoría"]) or "Pendiente",
+                        "quincena": q_r,
+                        "cenco": cc_r,
+                        "cedula": ced_r,
+                        "obs_cliente": obs_n,
+                        "resp_sergem": resp_n,
+                        "estado_auditoria": est_n,
                         "actualizado_por": st.session_state.auth["nombre"],
                     })
+
+                    og = mapa_orig_g.get((q_r, cc_r, ced_r))
+                    if og is not None and (
+                        obs_n != _limpiar_txt(og["Observación Cliente"])
+                        or resp_n != _limpiar_txt(og["Respuesta SERGEM"])
+                        or est_n != _limpiar_txt(og["Estado Auditoría"])
+                    ):
+                        eventos_g.append({
+                            "modulo": "Prefactura y Glosas",
+                            "accion": "ACTUALIZAR_GLOSA",
+                            "tabla_afectada": "prefactura_glosas",
+                            "registro_id": f"{q_r}|{cc_r}|{ced_r}",
+                            "ciudad": _limpiar_txt(r["Ciudad"]),
+                            "descripcion": f"Actualizó glosa/auditoría ({est_n}) para {r['Mensajero']} | CENCO {cc_r} | {q_r}",
+                            "detalle_anterior": {
+                                "obs_cliente": _limpiar_txt(og["Observación Cliente"]),
+                                "resp_sergem": _limpiar_txt(og["Respuesta SERGEM"]),
+                                "estado_auditoria": _limpiar_txt(og["Estado Auditoría"]),
+                            },
+                            "detalle_nuevo": {
+                                "obs_cliente": obs_n,
+                                "resp_sergem": resp_n,
+                                "estado_auditoria": est_n,
+                            },
+                        })
+
                 if not filas_g:
                     st.warning("Todas las filas mostradas pertenecen a cortes congelados.")
                 else:
                     ok, err = upsert_sb("prefactura_glosas", filas_g, on_conflict="quincena,cenco,cedula")
                     if ok:
+                        log_traza_lote(eventos_g)
                         cargar_todo(False)
                         st.session_state["flash_msg"] = ("success", "✅ Glosas y estados de auditoría guardados.")
                         st.rerun()
@@ -2772,6 +3019,16 @@ def render_tab_prefactura(modo_auditor: bool = False):
                 if cc2.button("🔒 Congelar Corte", use_container_width=True):
                     ok, err = upsert_sb("cortes_cerrados", [{"quincena": q_sel, "cerrado_por": st.session_state.auth["nombre"]}], on_conflict="quincena")
                     if ok:
+                        log_traza(
+                            modulo="Cortes Quincenales",
+                            accion="CONGELAR_CORTE",
+                            tabla_afectada="cortes_cerrados",
+                            registro_id=q_sel,
+                            ciudad="NACIONAL",
+                            jefe_zona="Nacional",
+                            descripcion=f"Congeló el corte quincenal {q_sel}",
+                            detalle_nuevo={"quincena": q_sel, "cerrado_por": st.session_state.auth["nombre"]},
+                        )
                         cargar_todo(False)
                         st.session_state["flash_msg"] = ("success", f"🔒 Corte {q_sel} congelado.")
                         st.rerun()
@@ -2780,6 +3037,17 @@ def render_tab_prefactura(modo_auditor: bool = False):
                 if cc3.button("🔓 Reabrir Corte", use_container_width=True):
                     ok, err = eliminar_corte_sb(q_sel)
                     if ok:
+                        log_traza(
+                            modulo="Cortes Quincenales",
+                            accion="REABRIR_CORTE",
+                            tabla_afectada="cortes_cerrados",
+                            registro_id=q_sel,
+                            ciudad="NACIONAL",
+                            jefe_zona="Nacional",
+                            descripcion=f"Reabrió el corte quincenal {q_sel}",
+                            detalle_anterior={"quincena": q_sel, "estado": "Congelado"},
+                            detalle_nuevo={"quincena": q_sel, "estado": "Abierto"},
+                        )
                         cargar_todo(False)
                         st.session_state["flash_msg"] = ("warning", f"🔓 Corte {q_sel} reabierto.")
                         st.rerun()
@@ -2859,6 +3127,7 @@ def render_tab_marcaciones():
 
     if st.button("💾 Confirmar Validaciones en Supabase", type="primary"):
         cambios, bloqueados = 0, 0
+        eventos_val = []
         mapa_orig = df_v.set_index("id_reg").to_dict(orient="index")
         for _, r in ed_v.iterrows():
             id_r = _limpiar_txt(r["id_reg"])
@@ -2871,17 +3140,42 @@ def render_tab_marcaciones():
                 if es_fecha_congelada(str(r["fecha"])):
                     bloqueados += 1
                     continue
+                val_n = _limpiar_txt(r["validacion"])
+                obs_n = _limpiar_txt(r["observacion_soporte"])
+                veh_n = _limpiar_txt(r["vehiculo"]) or "Moto"
                 ok, _ = actualizar_registro_sb(id_r, {
-                    "validacion": _limpiar_txt(r["validacion"]),
+                    "validacion": val_n,
                     "validado_por": st.session_state.auth["nombre"],
-                    "observacion_soporte": _limpiar_txt(r["observacion_soporte"]),
-                    "vehiculo": _limpiar_txt(r["vehiculo"]) or "Moto",
+                    "observacion_soporte": obs_n,
+                    "vehiculo": veh_n,
                 })
                 if ok:
                     cambios += 1
+                    eventos_val.append({
+                        "modulo": "Marcaciones",
+                        "accion": "VALIDAR_MARCACION",
+                        "tabla_afectada": "registros_diarios",
+                        "registro_id": id_r,
+                        "ciudad": _limpiar_txt(r["ciudad"]),
+                        "descripcion": (
+                            f"Actualizó validación de {id_r} ({r['mensajero']} - {r['fecha']}) "
+                            f"de '{_limpiar_txt(orig.get('validacion'))}' a '{val_n}'"
+                        ),
+                        "detalle_anterior": {
+                            "validacion": _limpiar_txt(orig.get("validacion")),
+                            "observacion_soporte": _limpiar_txt(orig.get("observacion_soporte")),
+                            "vehiculo": _limpiar_txt(orig.get("vehiculo")),
+                        },
+                        "detalle_nuevo": {
+                            "validacion": val_n,
+                            "observacion_soporte": obs_n,
+                            "vehiculo": veh_n,
+                        },
+                    })
         if bloqueados:
             st.warning(f"🔒 {bloqueados} registro(s) omitidos porque pertenecen a una quincena congelada.")
         if cambios:
+            log_traza_lote(eventos_val)
             cargar_todo(False)
             st.session_state["flash_msg"] = ("success", f"✅ {cambios} marcación(es) actualizadas.")
             st.rerun()
@@ -2985,6 +3279,15 @@ def render_tab_digitacion_rapida():
                     }
                     ok, err = insertar_sb("registros_diarios", fila)
                     if ok:
+                        log_traza(
+                            modulo="Digitación Rápida",
+                            accion="CREAR_MARCACION_CONTINGENCIA",
+                            tabla_afectada="registros_diarios",
+                            registro_id=id_reg,
+                            ciudad=fila["ciudad"],
+                            descripcion=f"Digitó turno {id_reg} ({est_d}) para {fila['mensajero']} el {f_str} en {fila['punto_venta']} ({calc['horas_netas']:.2f}h netas)",
+                            detalle_nuevo=fila,
+                        )
                         cargar_todo(False)
                         st.session_state["flash_msg"] = ("success", f"✅ Turno {id_reg} guardado correctamente.")
                         st.rerun()
@@ -3153,8 +3456,43 @@ def render_tab_personal_y_usuarios():
             if not filas_u:
                 st.warning("Completa al menos rol, usuario y clave en las filas que deseas guardar.")
             else:
+                mapa_orig_u = {
+                    _limpiar_txt(ru["usuario"]).lower(): ru
+                    for _, ru in df_u.iterrows()
+                } if not df_u.empty else {}
+                eventos_u = []
+                for fu in filas_u:
+                    ou = mapa_orig_u.get(fu["usuario"])
+                    safe_new = {k: ("***" if k == "clave" else v) for k, v in fu.items()}
+                    if ou is None:
+                        eventos_u.append({
+                            "modulo": "Usuarios Sistema",
+                            "accion": "CREAR_USUARIO",
+                            "tabla_afectada": "usuarios_sistema",
+                            "registro_id": fu["usuario"],
+                            "ciudad": fu["ciudad_asignada"],
+                            "descripcion": f"Creó usuario '{fu['usuario']}' ({fu['rol']} - {fu['nombre_mostrar']})",
+                            "detalle_nuevo": safe_new,
+                        })
+                    else:
+                        cols_cmp_u = ("rol", "clave", "nombre_mostrar", "ciudad_asignada", "cenco_asignado", "estado")
+                        cambio_u = any(_limpiar_txt(fu[k]) != _limpiar_txt(ou.get(k)) for k in cols_cmp_u)
+                        if cambio_u:
+                            safe_old = {k: ("***" if k == "clave" else _limpiar_txt(ou.get(k))) for k in cols_cmp_u}
+                            eventos_u.append({
+                                "modulo": "Usuarios Sistema",
+                                "accion": "ACTUALIZAR_USUARIO",
+                                "tabla_afectada": "usuarios_sistema",
+                                "registro_id": fu["usuario"],
+                                "ciudad": fu["ciudad_asignada"],
+                                "descripcion": f"Actualizó usuario '{fu['usuario']}' ({fu['rol']} - {fu['estado']})",
+                                "detalle_anterior": safe_old,
+                                "detalle_nuevo": {**safe_new, "clave_modificada": _limpiar_txt(fu["clave"]) != _limpiar_txt(ou.get("clave"))},
+                            })
+
                 ok, err = upsert_sb("usuarios_sistema", filas_u, on_conflict="usuario")
                 if ok:
+                    log_traza_lote(eventos_u)
                     cargar_todo(False)
                     st.session_state["flash_msg"] = ("success", "✅ Usuarios actualizados en Supabase.")
                     st.rerun()
@@ -3182,8 +3520,15 @@ def render_tab_personal_y_usuarios():
                 if not ced_ok or not nom_ok:
                     st.error("Cédula y Nombre Completo son obligatorios.")
                 else:
+                    df_p_prev = st.session_state.get("df_personal", pd.DataFrame())
+                    reg_prev = None
+                    if not df_p_prev.empty:
+                        mp_prev = df_p_prev[df_p_prev["cedula"].apply(_limpiar_txt) == ced_ok]
+                        if not mp_prev.empty:
+                            reg_prev = mp_prev.iloc[0]
+
                     pin_ok = (_limpiar_txt(pin_p) or ced_ok[-4:]).zfill(4)
-                    ok, err = upsert_sb("personal", [{
+                    fila_adm_p = {
                         "cedula": ced_ok,
                         "pin": pin_ok,
                         "nombre_completo": nom_ok,
@@ -3194,8 +3539,31 @@ def render_tab_personal_y_usuarios():
                         "ciudad": _limpiar_txt(ciu_p).upper() or "SANTIAGO DE CALI",
                         "cenco_base": _limpiar_txt(cc_p) or None,
                         "estado": est_p,
-                    }], on_conflict="cedula")
+                    }
+                    ok, err = upsert_sb("personal", [fila_adm_p], on_conflict="cedula")
                     if ok:
+                        acc_p = "ACTUALIZAR_PERSONAL" if reg_prev is not None else "CREAR_PERSONAL"
+                        det_ant_p = (
+                            {
+                                "nombre_completo": _limpiar_txt(reg_prev.get("nombre_completo")),
+                                "ciudad": _limpiar_txt(reg_prev.get("ciudad")),
+                                "vehiculo": _limpiar_txt(reg_prev.get("vehiculo")),
+                                "vinculacion": _limpiar_txt(reg_prev.get("vinculacion")),
+                                "cenco_base": _limpiar_txt(reg_prev.get("cenco_base")),
+                                "estado": _limpiar_txt(reg_prev.get("estado")),
+                            }
+                            if reg_prev is not None else None
+                        )
+                        log_traza(
+                            modulo="Personal",
+                            accion=acc_p,
+                            tabla_afectada="personal",
+                            registro_id=ced_ok,
+                            ciudad=fila_adm_p["ciudad"],
+                            descripcion=f"{'Actualizó' if reg_prev is not None else 'Creó'} colaborador {nom_ok} ({ced_ok}) desde panel Admin | Estado: {est_p}",
+                            detalle_anterior=det_ant_p,
+                            detalle_nuevo={k: v for k, v in fila_adm_p.items() if k != "pin"},
+                        )
                         cargar_todo(False)
                         st.session_state["flash_msg"] = ("success", f"✅ Colaborador {nom_ok} guardado (PIN `{pin_ok}`).")
                         st.rerun()
@@ -3237,7 +3605,8 @@ def render_tab_tarifas():
     )
     f_jefe_tar = c_t2.selectbox("👔 Filtrar CENCOs por Jefe de Zona:", ["Todos"] + JEFES_ZONA_LISTA + ["Sin asignar"], key="tar_f_jefe")
 
-    df_c = filtrar_df_por_jefe_sel(st.session_state.get("df_cencos", pd.DataFrame()), f_jefe_tar, col_ciudad="ciudad")
+    df_c_all = st.session_state.get("df_cencos", pd.DataFrame())
+    df_c = filtrar_df_por_jefe_sel(df_c_all, f_jefe_tar, col_ciudad="ciudad")
     ed_ver = st.session_state.get("ed_ver", 0)
     cols_c = ["empresa_cliente", "cenco", "punto_venta", "ciudad", "vehiculo", "tarifa_dia", "valor_hora_extra", "tarifa_fija_dom_fest", "valor_hora_recargo_df", "valor_hora_base", "estado"]
     ed_c = st.data_editor(
@@ -3276,8 +3645,48 @@ def render_tab_tarifas():
         if not filas_c:
             st.warning("Completa al menos Cliente, CENCO y Punto de Venta.")
         else:
+            mapa_orig_c = {
+                _limpiar_txt(rc["cenco"]): rc
+                for _, rc in df_c_all.iterrows()
+            } if not df_c_all.empty else {}
+            eventos_c = []
+            cols_cmp_c = (
+                "empresa_cliente", "punto_venta", "ciudad", "vehiculo",
+                "tarifa_dia", "valor_hora_extra", "tarifa_fija_dom_fest",
+                "valor_hora_recargo_df", "valor_hora_base", "estado",
+            )
+            for fc in filas_c:
+                oc = mapa_orig_c.get(fc["cenco"])
+                if oc is None:
+                    eventos_c.append({
+                        "modulo": "Clientes y Tarifas",
+                        "accion": "CREAR_CENCO",
+                        "tabla_afectada": "cencos_tarifas",
+                        "registro_id": fc["cenco"],
+                        "ciudad": fc["ciudad"],
+                        "descripcion": f"Creó CENCO {fc['cenco']} ({fc['empresa_cliente']} - {fc['punto_venta']})",
+                        "detalle_nuevo": fc,
+                    })
+                else:
+                    cambio_c = any(
+                        (_limpiar_float(fc[k]) != _limpiar_float(oc.get(k)) if ("tarifa" in k or "valor_" in k) else _limpiar_txt(fc[k]) != _limpiar_txt(oc.get(k)))
+                        for k in cols_cmp_c
+                    )
+                    if cambio_c:
+                        eventos_c.append({
+                            "modulo": "Clientes y Tarifas",
+                            "accion": "ACTUALIZAR_TARIFA",
+                            "tabla_afectada": "cencos_tarifas",
+                            "registro_id": fc["cenco"],
+                            "ciudad": fc["ciudad"],
+                            "descripcion": f"Actualizó tarifas/datos del CENCO {fc['cenco']} ({fc['punto_venta']})",
+                            "detalle_anterior": {k: oc.get(k) for k in cols_cmp_c},
+                            "detalle_nuevo": fc,
+                        })
+
             ok, err = upsert_sb("cencos_tarifas", filas_c, on_conflict="cenco")
             if ok:
+                log_traza_lote(eventos_c)
                 cargar_todo(False)
                 st.session_state["flash_msg"] = ("success", "✅ Tarifas y CENCOs guardados en Supabase.")
                 st.rerun()
@@ -3305,6 +3714,14 @@ else:
             cargar_todo(True)
             st.rerun()
         if st.button("🚪 Cerrar Sesión", use_container_width=True):
+            log_traza(
+                modulo="Sesión",
+                accion="LOGOUT",
+                tabla_afectada="sesion",
+                registro_id=st.session_state.auth.get("usuario") or st.session_state.auth.get("cedula"),
+                ciudad=st.session_state.auth.get("ciudad"),
+                descripcion=f"Cierre de sesión ({rol_actual}) — {st.session_state.auth['nombre']}",
+            )
             st.session_state.auth = {
                 "autenticado": False, "rol": None, "nombre": None,
                 "cedula": None, "usuario": None, "ciudad": "Todas", "cenco": "Todos",
@@ -3379,7 +3796,7 @@ else:
             )
             render_kpis_gerenciales(df_pf_adm)
 
-        t1, t2, t3, t4, t5, t6, t7 = st.tabs([
+        t1, t2, t3, t4, t5, t6, t7, t8 = st.tabs([
             "🗓️ 1. Matriz de Turnos",
             "📊 2. Prefactura y Glosas",
             "✅ 3. Marcaciones Diarias",
@@ -3387,6 +3804,7 @@ else:
             "💼 5. Nómina y Estadística",
             "👥 6. Personal y Usuarios",
             "💲 7. Tarifas y Jornada",
+            "🕵️ 8. Trazabilidad y Auditoría",
         ])
         with t1:
             render_tab_malla()
@@ -3402,3 +3820,11 @@ else:
             render_tab_personal_y_usuarios()
         with t7:
             render_tab_tarifas()
+        with t8:
+            if rol_actual == "admin_sergem":
+                render_tab_trazabilidad(
+                    sb=obtener_sb(),
+                    hoy_co_fn=hoy_co,
+                    jefes_zona_lista=JEFES_ZONA_LISTA,
+                    generar_excel_fn=generar_excel_estilizado,
+                )
