@@ -76,10 +76,6 @@ def _limpiar_txt(val) -> str:
     return s[:-2] if s.endswith(".0") else s
 
 
-def _es_media_jornada(obs: str) -> bool:
-    return "MEDIA JORNADA" in str(obs or "").upper()
-
-
 # ==============================================================================
 # 2. ESTILOS CORPORATIVOS SERGEM
 # ==============================================================================
@@ -158,34 +154,32 @@ def render_header(mostrar_badges: bool = True):
         if uri_logo
         else '<span style="font-weight:800;color:#D32F2F;font-size:1.3rem;">SERGEM S.A.S.</span>'
     )
-    badges = ""
+    badges_html = ""
     if mostrar_badges:
-        badges = (
+        badges_html = (
             '<div>'
             '<span class="badge-pill">🗄️ PostgreSQL / Supabase</span>'
             '<span class="badge-pill">⏱️ Jornada 7h / 3.5h</span>'
             '<span class="badge-pill">🌙 Nocturnas 7pm-6am</span>'
             '</div>'
         )
-    st.markdown(
-        f"""
-        <div class="sergem-header">
-            <div class="sergem-header-top">
-                <div>{logo_html}</div>
-                <div class="sergem-header-title">
-                    <div class="sergem-tag">Plataforma Nacional &bull; Operaciones y Automatización</div>
-                    <h2>Control de Mallas, Asistencia, Nómina y Facturación</h2>
-                </div>
-                <div style="width:120px;"></div>
-            </div>
-            <div class="sergem-header-sub">
-                <p>Gestión unificada para Coordinadores de Zona, Mensajeros, Dirección Administrativa y Gerencia.</p>
-                {badges}
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
+    html = (
+        '<div class="sergem-header">'
+        '<div class="sergem-header-top">'
+        f'<div>{logo_html}</div>'
+        '<div class="sergem-header-title">'
+        '<div class="sergem-tag">Plataforma Nacional &bull; Operaciones y Automatización</div>'
+        '<h2>Control de Mallas, Asistencia, Nómina y Facturación</h2>'
+        '</div>'
+        '<div style="width:120px;"></div>'
+        '</div>'
+        '<div class="sergem-header-sub">'
+        '<p>Gestión unificada para Coordinadores de Zona, Mensajeros, Dirección Administrativa y Gerencia.</p>'
+        f'{badges_html}'
+        '</div>'
+        '</div>'
     )
+    st.markdown(html, unsafe_allow_html=True)
 
 
 # ==============================================================================
@@ -281,7 +275,10 @@ def cargar_todo(mostrar_toast: bool = False):
 
 
 if "auth" not in st.session_state:
-    st.session_state.auth = {"autenticado": False, "rol": None, "nombre": None, "cedula": None, "ciudad": "Todas", "cenco": "Todos"}
+    st.session_state.auth = {
+        "autenticado": False, "rol": None, "nombre": None,
+        "cedula": None, "ciudad": "Todas", "cenco": "Todos",
+    }
 if "jornada_base" not in st.session_state:
     st.session_state.jornada_base = 7.0
 if "db_conectada" not in st.session_state:
@@ -360,6 +357,25 @@ def calcular_jornada(
     }
 
 
+def _calcular_horas_prog(fecha_str: str, h_ini, h_fin, tipo_nov: str) -> dict:
+    """Calcula horas programadas, extras proyectadas, nocturnas (19h-06h) y dom/fest para la vista Freeway."""
+    if str(tipo_nov).upper() not in ("TURNO", "APOYO") or not h_ini or not h_fin:
+        return {"hrs": 0.0, "ext": 0.0, "noc": 0.0, "df": 0.0}
+    try:
+        f_dt = datetime.strptime(str(fecha_str)[:10], "%Y-%m-%d").date()
+        t_i = datetime.strptime(str(h_ini)[:5], "%H:%M").time()
+        t_f = datetime.strptime(str(h_fin)[:5], "%H:%M").time()
+        calc = calcular_jornada(f_dt, t_i, None, None, t_f, st.session_state.jornada_base, sin_almuerzo=True)
+        return {
+            "hrs": calc["horas_netas"],
+            "ext": max(0.0, calc["horas_extras"]),
+            "noc": calc["horas_nocturnas"],
+            "df": calc["horas_dom_fest"],
+        }
+    except Exception:
+        return {"hrs": 0.0, "ext": 0.0, "noc": 0.0, "df": 0.0}
+
+
 def generar_excel_consolidado(df_nom_tot: pd.DataFrame, df_nom_det: pd.DataFrame, df_fac: pd.DataFrame) -> bytes:
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
@@ -371,8 +387,10 @@ def generar_excel_consolidado(df_nom_tot: pd.DataFrame, df_nom_det: pd.DataFrame
             df_nom_det.to_excel(writer, index=False, sheet_name="Nomina_Detalle_Diario", startrow=1)
         wb = writer.book
         navy = PatternFill(start_color="0F2942", end_color="0F2942", fill_type="solid")
-        thin = Border(left=Side(style="thin", color="CBD5E0"), right=Side(style="thin", color="CBD5E0"),
-                      top=Side(style="thin", color="CBD5E0"), bottom=Side(style="thin", color="CBD5E0"))
+        thin = Border(
+            left=Side(style="thin", color="CBD5E0"), right=Side(style="thin", color="CBD5E0"),
+            top=Side(style="thin", color="CBD5E0"), bottom=Side(style="thin", color="CBD5E0"),
+        )
         for ws in wb.worksheets:
             for c_i in range(1, ws.max_column + 1):
                 cell = ws.cell(row=2, column=c_i)
@@ -411,7 +429,10 @@ def render_login():
                 if st.form_submit_button("Ingresar a Marcación", type="primary", use_container_width=True):
                     ced_c, pin_c = _limpiar_txt(ced_in), _limpiar_txt(pin_in)
                     df_p = st.session_state.get("df_personal", pd.DataFrame())
-                    m = df_p[(df_p["cedula"].astype(str).str.strip() == ced_c) & (df_p["pin"].astype(str).str.strip() == pin_c)] if not df_p.empty else pd.DataFrame()
+                    m = (
+                        df_p[(df_p["cedula"].astype(str).str.strip() == ced_c) & (df_p["pin"].astype(str).str.strip() == pin_c)]
+                        if not df_p.empty else pd.DataFrame()
+                    )
                     if m.empty:
                         st.error("Cédula o PIN incorrectos.")
                     elif str(m.iloc[0].get("estado", "Activo")) != "Activo":
@@ -429,11 +450,14 @@ def render_login():
                 p_in = st.text_input("Contraseña:", type="password")
                 if st.form_submit_button("Ingresar al Panel", type="primary", use_container_width=True):
                     df_u = st.session_state.get("df_usuarios", pd.DataFrame())
-                    m = df_u[
-                        (df_u["usuario"].astype(str).str.strip().str.lower() == u_in.strip().lower())
-                        & (df_u["clave"].astype(str).str.strip() == p_in.strip())
-                        & (df_u["estado"].astype(str).str.strip() == "Activo")
-                    ] if not df_u.empty else pd.DataFrame()
+                    m = (
+                        df_u[
+                            (df_u["usuario"].astype(str).str.strip().str.lower() == u_in.strip().lower())
+                            & (df_u["clave"].astype(str).str.strip() == p_in.strip())
+                            & (df_u["estado"].astype(str).str.strip() == "Activo")
+                        ]
+                        if not df_u.empty else pd.DataFrame()
+                    )
                     if m.empty:
                         st.error("Usuario o contraseña inválidos.")
                     else:
@@ -455,9 +479,13 @@ def render_vista_mensajero():
     f_str = fecha_op.strftime("%Y-%m-%d")
 
     df_malla = st.session_state.get("df_malla", pd.DataFrame())
-    malla_hoy = df_malla[
-        (df_malla["cedula"].astype(str).str.strip() == ced) & (df_malla["fecha"].astype(str).str.strip() == f_str)
-    ].copy() if not df_malla.empty else pd.DataFrame()
+    malla_hoy = (
+        df_malla[
+            (df_malla["cedula"].astype(str).str.strip() == ced)
+            & (df_malla["fecha"].astype(str).str.strip() == f_str)
+        ].copy()
+        if not df_malla.empty else pd.DataFrame()
+    )
 
     st.subheader(f"👷 Marcación de Turno — {auth['nombre']} ({ced})")
     if malla_hoy.empty:
@@ -470,7 +498,10 @@ def render_vista_mensajero():
         return
 
     b_turno = malla_hoy[malla_hoy["tipo_novedad"].astype(str).str.upper().isin(["TURNO", "APOYO"])]
-    opciones = {f"Bloque {r['bloque']} | {r['empresa_cliente']} - {r['punto_venta']} (CENCO {r['cenco']}) [{r['tipo_novedad']}]": r for _, r in b_turno.iterrows()}
+    opciones = {
+        f"Bloque {r['bloque']} | {r['empresa_cliente']} - {r['punto_venta']} (CENCO {r['cenco']}) [{r['tipo_novedad']}]": r
+        for _, r in b_turno.iterrows()
+    }
     sel_lbl = st.selectbox("Asignación programada:", list(opciones.keys()))
     b_sel = opciones[sel_lbl]
 
@@ -503,7 +534,10 @@ def render_vista_mensajero():
         h_ra = c3.time_input("Regreso Almuerzo:", value=time(13, 0))
         h_sal = c4.time_input("Salida Turno:", value=def_out)
 
-    calc = calcular_jornada(fecha_op, h_ing, h_sa, h_ra, h_sal, st.session_state.jornada_base, sin_almuerzo=turno_der, media_jornada=es_mj)
+    calc = calcular_jornada(
+        fecha_op, h_ing, h_sa, h_ra, h_sal,
+        st.session_state.jornada_base, sin_almuerzo=turno_der, media_jornada=es_mj,
+    )
     st.info(
         f"📅 **{calc['dia_semana']} ({calc['tipo_dia']})** | Netas: **{calc['horas_netas']:.2f} h** | "
         f"Extras/Balance (base {calc['base_efectiva']:.1f}h): **{calc['horas_extras']:.2f} h** | "
@@ -516,7 +550,7 @@ def render_vista_mensajero():
         mp = df_pers[df_pers["cedula"].astype(str).str.strip() == ced] if not df_pers.empty else pd.DataFrame()
         veh = str(mp.iloc[0].get("vehiculo", "Moto")) if not mp.empty else "Moto"
         df_reg = st.session_state.get("df_registros", pd.DataFrame())
-        id_reg = f"REG-{ahora_co().strftime('%Y%m%d')}-{(len(df_reg)+1):04d}"
+        id_reg = f"REG-{ahora_co().strftime('%Y%m%d')}-{(len(df_reg) + 1):04d}"
 
         pref = "[MEDIA JORNADA AM] " if es_mj_am else ("[MEDIA JORNADA PM] " if es_mj_pm else "")
         fila = {
@@ -544,54 +578,153 @@ def render_vista_mensajero():
 
 
 # ==============================================================================
-# 7. PESTAÑA MALLA TIPO EXCEL + CONTROL DE DESCANSOS
+# 7. PESTAÑA MALLA — VISTA MATRIZ (ESTILO FREEWAY) + RESUMEN + EDITOR
 # ==============================================================================
 def render_tab_malla():
-    st.subheader("🗓️ Programación de Malla (Tipo Hoja de Cálculo)")
-    st.caption("Edita directamente en la tabla (o pega filas desde Excel), selecciona `tipo_novedad` desde la lista y guarda. El sistema verifica automáticamente los descansos.")
+    st.subheader("🗓️ Programación de Malla — Vista Matriz (Estilo Freeway)")
 
-    df_m = st.session_state.get("df_malla", pd.DataFrame())
+    df_m = st.session_state.get("df_malla", pd.DataFrame()).copy()
+    if df_m.empty:
+        st.info("Aún no hay programación cargada en `malla_programacion`.")
+        return
+
+    df_m["fecha"] = df_m["fecha"].astype(str).str[:10]
     ciudad_usr = st.session_state.auth.get("ciudad", "Todas")
 
-    if not df_m.empty:
-        c1, c2 = st.columns([1.2, 1.8])
-        ciudades = sorted(df_m["ciudad"].dropna().astype(str).unique().tolist())
-        idx_c = (ciudades.index(ciudad_usr) + 1) if ciudad_usr in ciudades else 0
-        f_ciu = c1.selectbox("Filtrar Ciudad:", ["Todas"] + ciudades, index=idx_c)
-        f_busq = c2.text_input("Buscar Mensajero / Cédula / Punto:").strip().lower()
+    # 1. Controles de Vista y Filtros
+    c1, c2, c3, c4 = st.columns([1.2, 1.1, 1.1, 1.4])
+    modo_vista = c1.selectbox(
+        "📅 Horizonte de fechas:",
+        ["Semana Ant. + Actual (14 días)", "Mes completo (Diciembre 2026)", "Últimos 21 días"],
+    )
+    ciudades = sorted(df_m["ciudad"].dropna().astype(str).unique().tolist())
+    idx_c = (ciudades.index(ciudad_usr) + 1) if ciudad_usr in ciudades else 0
+    f_ciu = c2.selectbox("📍 Ciudad:", ["Todas"] + ciudades, index=idx_c)
 
-        df_vista = df_m.copy()
-        if f_ciu != "Todas":
-            df_vista = df_vista[df_vista["ciudad"] == f_ciu]
-        if f_busq:
-            df_vista = df_vista[
-                df_vista["mensajero"].astype(str).str.lower().str.contains(f_busq, na=False)
-                | df_vista["cedula"].astype(str).str.lower().str.contains(f_busq, na=False)
-                | df_vista["punto_venta"].astype(str).str.lower().str.contains(f_busq, na=False)
-            ]
+    clientes = sorted(df_m["empresa_cliente"].dropna().astype(str).unique().tolist())
+    f_cli = c3.selectbox("🏢 Cliente:", ["Todos"] + clientes)
+    f_busq = c4.text_input("🔎 Buscar Colaborador / Cédula:").strip().lower()
 
-        # Control automático de descansos
-        if not df_vista.empty:
-            res_desc = (
-                df_vista.groupby(["cedula", "mensajero"], as_index=False)
+    df_f = df_m.copy()
+    if f_ciu != "Todas":
+        df_f = df_f[df_f["ciudad"] == f_ciu]
+    if f_cli != "Todos":
+        df_f = df_f[df_f["empresa_cliente"] == f_cli]
+    if f_busq:
+        df_f = df_f[
+            df_f["mensajero"].astype(str).str.lower().str.contains(f_busq, na=False)
+            | df_f["cedula"].astype(str).str.lower().str.contains(f_busq, na=False)
+        ]
+
+    # Definir rango de columnas (días)
+    hoy = hoy_co()
+    if modo_vista.startswith("Semana Ant."):
+        lunes_actual = hoy - timedelta(days=hoy.weekday())
+        f_ini = lunes_actual - timedelta(days=7)
+        f_fin = lunes_actual + timedelta(days=6)
+    elif modo_vista.startswith("Últimos 21"):
+        f_ini = hoy - timedelta(days=14)
+        f_fin = hoy + timedelta(days=6)
+    else:
+        f_ini = date(2026, 12, 1)
+        f_fin = date(2026, 12, 31)
+
+    fechas_rango = [(f_ini + timedelta(days=i)).strftime("%Y-%m-%d") for i in range((f_fin - f_ini).days + 1)]
+    df_rango = df_f[df_f["fecha"].isin(fechas_rango)].copy()
+
+    # Sub-pestañas: Matriz Freeway | Resumen Cliente/Ciudad | Editor Tabla
+    sub_fw, sub_res, sub_ed = st.tabs([
+        "📊 Vista Matriz Freeway (con Totales)",
+        "🏢 Resumen Simplificado (Cliente / Ciudad)",
+        "✏️ Editar / Cargar Turnos",
+    ])
+
+    with sub_fw:
+        if df_rango.empty:
+            st.warning("No hay turnos programados en el rango de fechas y filtros seleccionados.")
+        else:
+            dias_abr = ["L", "M", "X", "J", "V", "S", "D"]
+            col_labels = {}
+            for fs in fechas_rango:
+                dt_d = datetime.strptime(fs, "%Y-%m-%d").date()
+                col_labels[fs] = f"{dias_abr[dt_d.weekday()]} {dt_d.day:02d}"
+
+            filas_matriz = []
+            for (ced, nom, ciu), g in df_rango.groupby(["cedula", "mensajero", "ciudad"]):
+                fila = {"Colaborador": nom, "Cédula": ced, "Ciudad": ciu}
+                tot_hrs = tot_ext = tot_noc = tot_df = 0.0
+                cnt_desc = 0
+
+                mapa_dia = {r["fecha"]: r for _, r in g.iterrows()}
+                for fs in fechas_rango:
+                    lbl = col_labels[fs]
+                    if fs in mapa_dia:
+                        r = mapa_dia[fs]
+                        nov = str(r.get("tipo_novedad", "")).upper()
+                        if nov in ("TURNO", "APOYO"):
+                            hi = str(r.get("hora_prog_inicio") or "")[:5]
+                            hf = str(r.get("hora_prog_fin") or "")[:5]
+                            fila[lbl] = f"{hi}-{hf}" if (hi and hf) else nov
+                            c_h = _calcular_horas_prog(fs, hi, hf, nov)
+                            tot_hrs += c_h["hrs"]
+                            tot_ext += c_h["ext"]
+                            tot_noc += c_h["noc"]
+                            tot_df += c_h["df"]
+                        elif nov == "DESCANSO":
+                            fila[lbl] = "DESC"
+                            cnt_desc += 1
+                        elif nov == "VACACIONES":
+                            fila[lbl] = "VAC"
+                        elif nov == "INCAPACIDAD":
+                            fila[lbl] = "INC"
+                        else:
+                            fila[lbl] = nov[:4]
+                    else:
+                        fila[lbl] = ""
+
+                fila["Hrs Prog"] = round(tot_hrs, 1)
+                fila["Extras Proy"] = round(tot_ext, 1)
+                fila["Nocturnas"] = round(tot_noc, 1)
+                fila["Dom/Fest"] = round(tot_df, 1)
+                fila["Desc"] = cnt_desc
+                filas_matriz.append(fila)
+
+            df_fw = pd.DataFrame(filas_matriz).sort_values(by=["Ciudad", "Colaborador"])
+            st.caption(
+                "💡 **Convenciones:** `DESC` = Descanso | `VAC` = Vacaciones | `INC` = Incapacidad | "
+                "`HH:MM-HH:MM` = Turno programado. Los totales a la derecha se calculan automáticamente."
+            )
+            st.dataframe(df_fw, use_container_width=True, hide_index=True, height=460)
+
+    with sub_res:
+        if df_rango.empty:
+            st.info("Sin datos para resumir en este rango.")
+        else:
+            st.markdown("**Resumen por Cliente y Ciudad**")
+            res_cc = (
+                df_rango.groupby(["empresa_cliente", "ciudad"], as_index=False)
                 .agg(
-                    dias_programados=("fecha", "nunique"),
+                    colaboradores=("cedula", "nunique"),
                     turnos=("tipo_novedad", lambda s: int(s.isin(["TURNO", "APOYO"]).sum())),
                     descansos=("tipo_novedad", lambda s: int((s == "DESCANSO").sum())),
+                    vacaciones=("tipo_novedad", lambda s: int((s == "VACACIONES").sum())),
+                    incapacidades=("tipo_novedad", lambda s: int((s == "INCAPACIDAD").sum())),
                 )
             )
-            sin_desc = res_desc[(res_desc["dias_programados"] >= 6) & (res_desc["descansos"] == 0)]
-            if not sin_desc.empty:
-                st.warning(f"⚠️ **Alerta de Descansos:** {len(sin_desc)} colaborador(es) tienen 6+ días programados sin ningún `DESCANSO` asignado.")
+            st.dataframe(res_cc, use_container_width=True, hide_index=True)
 
-        cols_ed = ["fecha", "cedula", "mensajero", "empresa_cliente", "cenco", "punto_venta", "ciudad", "bloque", "hora_prog_inicio", "hora_prog_fin", "tipo_novedad", "observacion_malla"]
+    with sub_ed:
+        cols_ed = [
+            "fecha", "cedula", "mensajero", "empresa_cliente", "cenco",
+            "punto_venta", "ciudad", "bloque", "hora_prog_inicio",
+            "hora_prog_fin", "tipo_novedad", "observacion_malla",
+        ]
         for c in cols_ed:
-            if c not in df_vista.columns:
-                df_vista[c] = ""
-
+            if c not in df_f.columns:
+                df_f[c] = ""
         ed_ver = st.session_state.get("ed_ver", 0)
         edit_m = st.data_editor(
-            df_vista[cols_ed].sort_values(by=["fecha", "mensajero"], ascending=[False, True]),
+            df_f[cols_ed].sort_values(by=["fecha", "mensajero"], ascending=[False, True]),
             use_container_width=True,
             hide_index=True,
             num_rows="dynamic",
@@ -601,7 +734,6 @@ def render_tab_malla():
             },
             key=f"editor_malla_grid_{ed_ver}",
         )
-
         if st.button("💾 Guardar Cambios de Malla en Supabase", type="primary"):
             filas_upd = []
             for _, r in edit_m.iterrows():
@@ -633,7 +765,7 @@ def render_tab_malla():
 
 
 # ==============================================================================
-# 8. VALIDACIÓN, NÓMINA INTERNA Y FACTURACIÓN CLIENTES (DOÑA YESENIA)
+# 8. VALIDACIÓN, NÓMINA INTERNA Y FACTURACIÓN CLIENTES
 # ==============================================================================
 def render_tab_validacion_y_facturacion():
     st.subheader("✅ Validación Diaria, Cobro a Clientes y Nómina Interna")
@@ -667,7 +799,6 @@ def render_tab_validacion_y_facturacion():
     if aprob.empty:
         return
 
-    # 1. Nómina Interna Totalizada (incluye recargo nocturno 7pm-6am)
     nom_tot = aprob.groupby(["cedula", "mensajero"], as_index=False).agg(
         dias_laborados=("fecha", "nunique"),
         turnos=("id_reg", "count"),
@@ -677,7 +808,6 @@ def render_tab_validacion_y_facturacion():
         horas_nocturnas_7pm_6am=("horas_nocturnas", "sum"),
     )
 
-    # 2. Facturación Clientes (cruza tarifas desde cencos_tarifas)
     fac_grp = aprob.groupby(["empresa_cliente", "cenco", "punto_venta", "ciudad", "cedula", "mensajero", "vehiculo"], as_index=False).agg(
         cant_dias=("fecha", "nunique"),
         horas_extras=("horas_extras", lambda s: round(max(0.0, float(s.sum())), 2)),
@@ -713,7 +843,7 @@ def render_tab_validacion_y_facturacion():
 
 
 # ==============================================================================
-# 9. GESTIÓN DE USUARIOS ADMINISTRATIVOS, PERSONAL Y CENCOS
+# 9. GESTIÓN DE USUARIOS ADMIN, PERSONAL Y CENCOS (SOLO ADMIN)
 # ==============================================================================
 def render_tab_usuarios_y_maestros():
     st.subheader("👥 Gestión de Personal, CENCOs y Usuarios Administrativos")
@@ -721,8 +851,9 @@ def render_tab_usuarios_y_maestros():
     with st.expander("🔑 Usuarios Administrativos (`usuarios_sistema`) — Crear o editar aquí mismo", expanded=True):
         df_u = st.session_state.get("df_usuarios", pd.DataFrame())
         ed_ver = st.session_state.get("ed_ver", 0)
+        cols_u = ["rol", "usuario", "clave", "nombre_mostrar", "ciudad_asignada", "cenco_asignado", "estado"]
         edit_u = st.data_editor(
-            df_u[["rol", "usuario", "clave", "nombre_mostrar", "ciudad_asignada", "cenco_asignado", "estado"]] if not df_u.empty else pd.DataFrame(columns=["rol", "usuario", "clave", "nombre_mostrar", "ciudad_asignada", "cenco_asignado", "estado"]),
+            df_u[cols_u] if not df_u.empty else pd.DataFrame(columns=cols_u),
             use_container_width=True,
             hide_index=True,
             num_rows="dynamic",
@@ -762,32 +893,37 @@ def render_tab_usuarios_y_maestros():
 
 
 # ==============================================================================
-# 10. CONTROLADOR PRINCIPAL
+# 10. CONTROLADOR PRINCIPAL CON RESTRICCIÓN POR ROL
 # ==============================================================================
 if not st.session_state.auth["autenticado"]:
     render_login()
 else:
+    rol_actual = str(st.session_state.auth.get("rol", "")).strip().lower()
+
     with st.sidebar:
         if RUTA_LOGO:
             st.image(str(RUTA_LOGO), use_container_width=True)
         st.markdown(f"### 👤 {st.session_state.auth['nombre']}")
-        st.caption(f"Rol: `{st.session_state.auth['rol']}` | Sync: {st.session_state.get('ultima_sincro', '-')} (CO)")
+        st.caption(f"Rol: `{rol_actual}` | Sync: {st.session_state.get('ultima_sincro', '-')} (CO)")
         if st.button("🔄 Sincronizar Supabase", use_container_width=True):
             cargar_todo(True)
             st.rerun()
         if st.button("🚪 Cerrar Sesión", use_container_width=True):
-            st.session_state.auth = {"autenticado": False, "rol": None, "nombre": None, "cedula": None, "ciudad": "Todas", "cenco": "Todos"}
+            st.session_state.auth = {
+                "autenticado": False, "rol": None, "nombre": None,
+                "cedula": None, "ciudad": "Todas", "cenco": "Todos",
+            }
             st.rerun()
         st.divider()
         st.caption("Desarrollado por **Gestión Logik** para SERGEM Mensajería S.A.S.")
 
     render_header(mostrar_badges=True)
 
-    if st.session_state.auth["rol"] == "mensajero":
+    if rol_actual == "mensajero":
         render_vista_mensajero()
-    else:
+    elif rol_actual == "admin_sergem":
         t1, t2, t3 = st.tabs([
-            "🗓️ 1. Malla de Turnos (Tipo Excel)",
+            "🗓️ 1. Malla de Turnos (Freeway)",
             "✅ 2. Validación, Nómina y Cobro Clientes",
             "👥 3. Usuarios Admin, Personal y CENCOs",
         ])
@@ -797,3 +933,13 @@ else:
             render_tab_validacion_y_facturacion()
         with t3:
             render_tab_usuarios_y_maestros()
+    else:
+        # Jefes de zona, encargados de punto y auditores: SIN acceso a pestaña 3
+        t1, t2 = st.tabs([
+            "🗓️ 1. Malla de Turnos (Freeway)",
+            "✅ 2. Validación, Nómina y Cobro Clientes",
+        ])
+        with t1:
+            render_tab_malla()
+        with t2:
+            render_tab_validacion_y_facturacion()
