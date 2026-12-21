@@ -193,12 +193,178 @@ def _normalizar_ciudad(val) -> str:
     return " ".join(txt.split())
 
 
+def _es_alias_jefe_base(usr_l: str, nom_norm: str) -> str | None:
+    """Agrupa variantes conocidas de los 3 jefes base (con o sin tilde / alias de ciudad)."""
+    if nom_norm == "JOHN PULIDO" or ("john" in usr_l and "pulido" in usr_l):
+        return "John Pulido"
+    if nom_norm == "JULIETH HERNANDEZ" or ("julieth" in usr_l and "hernandez" in usr_l):
+        return "Julieth Hernández"
+    if nom_norm in ("JAHN LUKAS", "MEDELLIN", "ANTIOQUIA") or ("jahn" in usr_l and "lukas" in usr_l) or usr_l in ("medellin", "antioquia"):
+        return "Jahn Lukas"
+    return None
+
+
+def _canonizar_jefe_zona(val) -> str:
+    txt = " ".join(_limpiar_txt(val).split())
+    if not txt:
+        return ""
+    norm = _normalizar_ciudad(txt)
+    if norm == "SIN ASIGNAR":
+        return "Sin asignar"
+    for j_base in ZONAS_JEFE_ZONA.keys():
+        if _normalizar_ciudad(j_base) == norm:
+            return j_base
+    alias = _es_alias_jefe_base("", norm)
+    if alias:
+        return alias
+    df_u = st.session_state.get("df_usuarios", pd.DataFrame())
+    if df_u is not None and not df_u.empty and "nombre_mostrar" in df_u.columns and "rol" in df_u.columns:
+        df_jz = df_u[df_u["rol"].apply(lambda x: _limpiar_txt(x).lower()) == "jefe_zona"]
+        for _, ru in df_jz.iterrows():
+            nm = " ".join(_limpiar_txt(ru.get("nombre_mostrar")).split())
+            if nm and _normalizar_ciudad(nm) == norm:
+                return nm
+    df_zc = st.session_state.get("df_zonas_ciudades", pd.DataFrame())
+    if df_zc is not None and not df_zc.empty and "jefe_zona" in df_zc.columns:
+        for jv in df_zc["jefe_zona"].dropna().astype(str).tolist():
+            jc = " ".join(_limpiar_txt(jv).split())
+            if jc and _normalizar_ciudad(jc) == norm:
+                return jc
+    return txt
+
+
+def obtener_lista_jefes_zona() -> list[str]:
+    """Lista dinámica de Jefes de Zona: base + usuarios activos con rol jefe_zona + zonas_ciudades."""
+    canon = {_normalizar_ciudad(j): j for j in ZONAS_JEFE_ZONA.keys()}
+
+    df_u = st.session_state.get("df_usuarios", pd.DataFrame())
+    if df_u is not None and not df_u.empty and "rol" in df_u.columns:
+        df_jz = df_u[df_u["rol"].apply(lambda x: _limpiar_txt(x).lower()) == "jefe_zona"]
+        if "estado" in df_jz.columns:
+            df_jz = df_jz[df_jz["estado"].apply(lambda x: _limpiar_txt(x).lower()) == "activo"]
+        for _, ru in df_jz.iterrows():
+            usr_l = _normalizar_ciudad(ru.get("usuario")).lower()
+            nom_raw = " ".join(_limpiar_txt(ru.get("nombre_mostrar")).split())
+            nom_norm = _normalizar_ciudad(nom_raw)
+            if not nom_norm or any(k in usr_l for k in SUBZONAS_ALIAS.keys()):
+                continue
+            alias = _es_alias_jefe_base(usr_l, nom_norm)
+            if alias:
+                canon.setdefault(_normalizar_ciudad(alias), alias)
+                continue
+            if nom_norm != "SIN ASIGNAR" and nom_norm not in canon:
+                canon[nom_norm] = nom_raw
+
+    df_zc = st.session_state.get("df_zonas_ciudades", pd.DataFrame())
+    if df_zc is not None and not df_zc.empty and "jefe_zona" in df_zc.columns:
+        for j_val in df_zc["jefe_zona"].dropna().astype(str).tolist():
+            j_c = _canonizar_jefe_zona(j_val)
+            j_n = _normalizar_ciudad(j_c)
+            if j_n and j_n != "SIN ASIGNAR" and j_n not in canon:
+                canon[j_n] = j_c
+
+    df_p = st.session_state.get("df_personal", pd.DataFrame())
+    if df_p is not None and not df_p.empty and "jefe_zona" in df_p.columns:
+        for j_val in df_p["jefe_zona"].dropna().astype(str).tolist():
+            j_c = _canonizar_jefe_zona(j_val)
+            j_n = _normalizar_ciudad(j_c)
+            if j_n and j_n != "SIN ASIGNAR" and j_n not in canon:
+                canon[j_n] = j_c
+
+    return list(canon.values())
+
+
+def obtener_zonas_dict() -> dict[str, set[str]]:
+    """Mapa dinámico {jefe_zona: {ciudades_normalizadas}}. Usa Supabase si zonas_ciudades existe y tiene filas."""
+    df_zc = st.session_state.get("df_zonas_ciudades", pd.DataFrame())
+    if st.session_state.get("tabla_zonas_ok", False) and df_zc is not None and not df_zc.empty:
+        mapa: dict[str, set[str]] = {}
+        for _, rz in df_zc.iterrows():
+            cn = _normalizar_ciudad(rz.get("ciudad_norm") or rz.get("ciudad_nombre"))
+            j_c = _canonizar_jefe_zona(rz.get("jefe_zona"))
+            if not cn or not j_c or j_c == "Sin asignar":
+                continue
+            mapa.setdefault(j_c, set()).add(cn)
+        for j_act in obtener_lista_jefes_zona():
+            mapa.setdefault(j_act, set())
+        return mapa
+
+    mapa_base = {j: {_normalizar_ciudad(c) for c in cs} for j, cs in ZONAS_JEFE_ZONA.items()}
+    for j_act in obtener_lista_jefes_zona():
+        mapa_base.setdefault(j_act, set())
+    return mapa_base
+
+
+def _obtener_mapa_override_jefe_personal() -> dict[str, str]:
+    """Devuelve {cedula: jefe_zona_canon} para colaboradores con jefe_zona asignado explícitamente en personal."""
+    df_p = st.session_state.get("df_personal", pd.DataFrame())
+    if df_p is None or df_p.empty or "jefe_zona" not in df_p.columns or "cedula" not in df_p.columns:
+        return {}
+    ov: dict[str, str] = {}
+    for _, rp in df_p.iterrows():
+        jv = _canonizar_jefe_zona(rp.get("jefe_zona"))
+        if jv and jv != "Sin asignar":
+            ck = _limpiar_txt(rp.get("cedula"))
+            if ck:
+                ov[ck] = jv
+    return ov
+
+
 def resolver_jefe_zona_por_ciudad(ciudad_val) -> str:
     c_norm = _normalizar_ciudad(ciudad_val)
-    for jefe, ciudades in ZONAS_JEFE_ZONA.items():
+    if not c_norm:
+        return "Sin asignar"
+    for jefe, ciudades in obtener_zonas_dict().items():
         if c_norm in ciudades:
             return jefe
     return "Sin asignar"
+
+
+def resolver_jefe_colaborador(ciudad_val, jefe_override=None, cedula: str | None = None) -> str:
+    """Prioriza asignación directa en personal.jefe_zona; si está vacía, resuelve por ciudad en zonas_ciudades."""
+    ov = _canonizar_jefe_zona(jefe_override)
+    if ov and ov != "Sin asignar":
+        return ov
+    if cedula is not None:
+        ck = _limpiar_txt(cedula)
+        if ck:
+            ov_map = _obtener_mapa_override_jefe_personal().get(ck)
+            if ov_map:
+                return ov_map
+    return resolver_jefe_zona_por_ciudad(ciudad_val)
+
+
+def resolver_jefe_usuario_actual() -> str | None:
+    """Retorna el nombre canónico del Jefe de Zona autenticado (None para otros roles o subzonas)."""
+    auth = st.session_state.get("auth", {})
+    rol = _limpiar_txt(auth.get("rol")).lower()
+    if rol != "jefe_zona":
+        return None
+    nombre_raw = " ".join(_limpiar_txt(auth.get("nombre")).split())
+    nombre_norm = _normalizar_ciudad(nombre_raw)
+    usr_l = _normalizar_ciudad(auth.get("usuario")).lower()
+    ciu_asig_norm = _normalizar_ciudad(auth.get("ciudad")).lower()
+
+    if any(k in usr_l for k in SUBZONAS_ALIAS.keys()):
+        return None
+    alias = _es_alias_jefe_base(usr_l, nombre_norm)
+    if alias:
+        return alias
+    for k in ("john", "pulido"):
+        if k in ciu_asig_norm and "pulido" in ciu_asig_norm:
+            return "John Pulido"
+    if "julieth" in ciu_asig_norm or "hernandez" in ciu_asig_norm:
+        return "Julieth Hernández"
+    if ciu_asig_norm in ("medellin", "antioquia", "jahn lukas"):
+        return "Jahn Lukas"
+
+    for j_lbl in obtener_lista_jefes_zona():
+        j_n = _normalizar_ciudad(j_lbl)
+        if nombre_norm and nombre_norm == j_n:
+            return j_lbl
+        if usr_l and usr_l.replace(".", " ") == j_n.lower():
+            return j_lbl
+    return nombre_raw or None
 
 
 def obtener_ciudades_permitidas_usuario() -> set[str] | None:
@@ -211,24 +377,29 @@ def obtener_ciudades_permitidas_usuario() -> set[str] | None:
     if rol == "admin_sergem":
         return None
 
-    nombre = _normalizar_ciudad(auth.get("nombre")).lower()
     usuario = _normalizar_ciudad(auth.get("usuario")).lower()
     ciu_asig_raw = _limpiar_txt(auth.get("ciudad"))
     ciu_asig_norm = _normalizar_ciudad(ciu_asig_raw).lower()
+    zonas_dyn = obtener_zonas_dict()
 
     if rol == "jefe_zona":
-        if any(k in usuario or k in nombre or k in ciu_asig_norm for k in ("john", "pulido")):
-            return set(ZONAS_JEFE_ZONA["John Pulido"])
-        if any(k in usuario or k in nombre or k in ciu_asig_norm for k in ("julieth", "hernandez")):
-            return set(ZONAS_JEFE_ZONA["Julieth Hernández"])
-        if any(k in usuario or k in nombre or k in ciu_asig_norm for k in ("jahn", "lukas", "medellin", "antioquia")):
-            return set(ZONAS_JEFE_ZONA["Jahn Lukas"])
         for alias_k, ciudades_sub in SUBZONAS_ALIAS.items():
             if alias_k in usuario:
                 return set(ciudades_sub)
+        jefe_canon = resolver_jefe_usuario_actual()
+        if jefe_canon and jefe_canon in zonas_dyn:
+            cs_dyn = set(zonas_dyn[jefe_canon])
+            if cs_dyn or st.session_state.get("tabla_zonas_ok", False):
+                return cs_dyn
+        if ciu_asig_raw and ciu_asig_norm != "todas":
+            for jefe, ciudades in zonas_dyn.items():
+                if _normalizar_ciudad(jefe).lower() == ciu_asig_norm:
+                    return set(ciudades)
+            return {_normalizar_ciudad(x) for x in ciu_asig_raw.split(",") if _limpiar_txt(x)}
+        return set()
 
     if ciu_asig_raw and ciu_asig_norm != "todas":
-        for jefe, ciudades in ZONAS_JEFE_ZONA.items():
+        for jefe, ciudades in zonas_dyn.items():
             if _normalizar_ciudad(jefe).lower() == ciu_asig_norm:
                 return set(ciudades)
         return {_normalizar_ciudad(x) for x in ciu_asig_raw.split(",") if _limpiar_txt(x)}
@@ -255,22 +426,61 @@ def filtrar_df_por_alcance_usuario(df: pd.DataFrame, col_ciudad: str = "ciudad",
         return out[out[col_cenco].apply(_limpiar_txt).isin(cencos_perm)].copy()
 
     ciudades_perm = obtener_ciudades_permitidas_usuario()
-    if ciudades_perm is not None and col_ciudad in out.columns:
-        return out[out[col_ciudad].apply(_normalizar_ciudad).isin(ciudades_perm)].copy()
+    if ciudades_perm is not None:
+        jefe_canon = resolver_jefe_usuario_actual()
+        ov_map = _obtener_mapa_override_jefe_personal() if (jefe_canon and "cedula" in out.columns) else {}
+        if jefe_canon and ov_map and "cedula" in out.columns:
+            jefe_canon_norm = _normalizar_ciudad(jefe_canon)
+
+            def _fila_visible(row) -> bool:
+                ced_k = _limpiar_txt(row.get("cedula"))
+                if ced_k in ov_map:
+                    return _normalizar_ciudad(ov_map[ced_k]) == jefe_canon_norm
+                if col_ciudad in out.columns:
+                    return _normalizar_ciudad(row.get(col_ciudad)) in ciudades_perm
+                return False
+
+            return out[out.apply(_fila_visible, axis=1)].copy()
+        if col_ciudad in out.columns:
+            return out[out[col_ciudad].apply(_normalizar_ciudad).isin(ciudades_perm)].copy()
 
     return out
 
 
 def filtrar_df_por_jefe_sel(df: pd.DataFrame, f_jefe: str, col_ciudad: str = "ciudad") -> pd.DataFrame:
-    if df is None or df.empty or not f_jefe or f_jefe == "Todos" or col_ciudad not in df.columns:
+    if df is None or df.empty or not f_jefe or f_jefe == "Todos":
         return pd.DataFrame() if df is None else df.copy()
-    return df[df[col_ciudad].apply(resolver_jefe_zona_por_ciudad) == f_jefe].copy()
+    target_norm = _normalizar_ciudad(f_jefe)
+    ov_map = _obtener_mapa_override_jefe_personal() if "cedula" in df.columns else {}
+    if "cedula" in df.columns and ov_map:
+        def _match_jefe(row) -> bool:
+            ciu_v = row.get(col_ciudad) if col_ciudad in df.columns else ""
+            j_res = resolver_jefe_colaborador(ciu_v, cedula=row.get("cedula"))
+            return _normalizar_ciudad(j_res) == target_norm
+        return df[df.apply(_match_jefe, axis=1)].copy()
+    if col_ciudad not in df.columns:
+        return df.copy()
+    return df[df[col_ciudad].apply(lambda c: _normalizar_ciudad(resolver_jefe_zona_por_ciudad(c)) == target_norm)].copy()
+
+
+def _obtener_todas_ciudades_catalogo() -> list[str]:
+    ciudades_set = set()
+    for lst in CIUDADES_CANONICAS_ZONA.values():
+        ciudades_set.update(_normalizar_ciudad(c) for c in lst if _limpiar_txt(c))
+    for cs in obtener_zonas_dict().values():
+        ciudades_set.update(_normalizar_ciudad(c) for c in cs if _limpiar_txt(c))
+    ciudades_set.add("IBAGUE")
+    for k_df in ("df_personal", "df_cencos", "df_malla"):
+        df_tmp = st.session_state.get(k_df, pd.DataFrame())
+        if df_tmp is not None and not df_tmp.empty and "ciudad" in df_tmp.columns:
+            ciudades_set.update(_normalizar_ciudad(c) for c in df_tmp["ciudad"].dropna().tolist() if _limpiar_txt(c))
+    return sorted(c for c in ciudades_set if c)
 
 
 def obtener_ciudades_formulario() -> list[str]:
     """Devuelve lista limpia y ordenada de ciudades permitidas para formularios de alta/reingreso."""
     ciudades_perm = obtener_ciudades_permitidas_usuario()
-    todas_canonicas = sorted({c for lst in CIUDADES_CANONICAS_ZONA.values() for c in lst} | {"IBAGUE"})
+    todas_canonicas = _obtener_todas_ciudades_catalogo()
     if ciudades_perm is None:
         return todas_canonicas
     filtradas = [c for c in todas_canonicas if _normalizar_ciudad(c) in ciudades_perm]
@@ -368,6 +578,16 @@ def _normalizar_df_cargado(clave: str, df: pd.DataFrame) -> pd.DataFrame:
             df["cedula"] = df["cedula"].apply(_limpiar_txt)
         if "pin" in df.columns:
             df["pin"] = df["pin"].apply(lambda x: _limpiar_txt(x).zfill(4) if _limpiar_txt(x) else "")
+        if "jefe_zona" in df.columns:
+            df["jefe_zona"] = df["jefe_zona"].apply(_limpiar_txt)
+    elif clave == "df_zonas_ciudades":
+        for col_z in ("ciudad_norm", "ciudad_nombre", "jefe_zona", "actualizado_por"):
+            if col_z in df.columns:
+                df[col_z] = df[col_z].apply(_limpiar_txt)
+        if "ciudad_norm" in df.columns:
+            df["ciudad_norm"] = df["ciudad_norm"].apply(_normalizar_ciudad)
+        if "ciudad_nombre" in df.columns:
+            df["ciudad_nombre"] = df["ciudad_nombre"].apply(_normalizar_ciudad)
     elif clave == "df_pend_malla":
         if "id" in df.columns:
             df["id"] = pd.to_numeric(df["id"], errors="coerce").fillna(0).astype(int)
@@ -833,6 +1053,23 @@ def actualizar_pendiente_malla_sb(pendiente_id: int, campos: dict) -> tuple[bool
         return False, str(exc)
 
 
+def upsert_zonas_ciudades_sb(filas: list[dict]) -> tuple[bool, str]:
+    if not filas:
+        return True, "OK"
+    return upsert_sb("zonas_ciudades", filas, on_conflict="ciudad_norm")
+
+
+def eliminar_ciudad_zona_sb(ciudad_norm: str) -> tuple[bool, str]:
+    sb = obtener_sb()
+    if sb is None:
+        return False, "Sin conexión a Supabase."
+    try:
+        sb.table("zonas_ciudades").delete().eq("ciudad_norm", ciudad_norm).execute()
+        return True, "OK"
+    except Exception as exc:
+        return False, str(exc)
+
+
 def log_traza(
     modulo: str,
     accion: str,
@@ -908,6 +1145,12 @@ def cargar_todo(mostrar_toast: bool = False):
     ok_pm, df_pm, _ = leer_sb("malla_pendientes_personal")
     st.session_state["df_pend_malla"] = _normalizar_df_cargado("df_pend_malla", df_pm) if ok_pm else pd.DataFrame()
     st.session_state["tabla_pend_malla_ok"] = ok_pm
+
+    ok_zc, df_zc, _ = leer_sb("zonas_ciudades")
+    st.session_state["df_zonas_ciudades"] = _normalizar_df_cargado("df_zonas_ciudades", df_zc) if ok_zc else pd.DataFrame()
+    st.session_state["tabla_zonas_ok"] = ok_zc
+    df_p_loaded = st.session_state.get("df_personal", pd.DataFrame())
+    st.session_state["col_jefe_pers_ok"] = ("jefe_zona" in df_p_loaded.columns) if not df_p_loaded.empty else False
 
     st.session_state.db_conectada = len(errores) == 0
     st.session_state.db_error = " | ".join(errores)
@@ -1393,7 +1636,7 @@ def construir_comparativo_prog_vs_real(
 
         filas.append({
             "Fecha": f_s,
-            "Jefe de Zona": resolver_jefe_zona_por_ciudad(rm["ciudad"]),
+            "Jefe de Zona": resolver_jefe_colaborador(rm["ciudad"], cedula=ced),
             "Ciudad": rm["ciudad"],
             "Cédula": ced,
             "Colaborador": rm["mensajero"],
@@ -1483,7 +1726,7 @@ def construir_prefactura_desde_aprobados(df_reg: pd.DataFrame, df_cencos: pd.Dat
             est_aud = _limpiar_txt(rg.get("estado_auditoria")) or "Pendiente"
 
         filas.append({
-            "Quincena": q, "Jefe de Zona": resolver_jefe_zona_por_ciudad(ciu),
+            "Quincena": q, "Jefe de Zona": resolver_jefe_colaborador(ciu, cedula=ced),
             "Cliente": emp, "CENCO": cc, "Punto de Venta": pv,
             "Ciudad": ciu, "Cédula": ced, "Mensajero": mens, "Vehículo": veh,
             "Días": dias_lista, "Cant. Días": cant_dias, "Horas Extras": he_pagar,
@@ -1868,7 +2111,7 @@ def dialogo_clonar_semana(ciudad_default: str, jefe_default: str = "Todos"):
     rol_act = _limpiar_txt(st.session_state.auth.get("rol")).lower()
     jefe_clon = "Todos"
     if rol_act == "admin_sergem":
-        j_opts = ["Todos"] + JEFES_ZONA_LISTA + ["Sin asignar"]
+        j_opts = ["Todos"] + obtener_lista_jefes_zona() + ["Sin asignar"]
         idx_j = j_opts.index(jefe_default) if jefe_default in j_opts else 0
         jefe_clon = st.selectbox("👔 Jefe de Zona a clonar:", j_opts, index=idx_j)
         df_m = filtrar_df_por_jefe_sel(df_m, jefe_clon, col_ciudad="ciudad")
@@ -2097,6 +2340,10 @@ def dialogo_nuevo_trabajador():
         pla_in = c6.text_input("Placa:", placeholder="Ej. ABC12D")
         vinc_in = c7.selectbox("Vinculación:", ["Fijo / Planta", "Prestación de Servicios"])
 
+        rol_nt = _limpiar_txt(st.session_state.auth.get("rol")).lower()
+        jef_nt = "(Según ciudad)"
+        if rol_nt == "admin_sergem" and st.session_state.get("col_jefe_pers_ok", False):
+            jef_nt = st.selectbox("👔 Jefe de Zona (opcional — si eliges 'Según ciudad' se asigna automático):", ["(Según ciudad)"] + obtener_lista_jefes_zona())
         pin_in = st.text_input("PIN de acceso (opcional — si lo dejas vacío serán los últimos 4 dígitos de la cédula):", max_chars=6)
 
         if st.form_submit_button("💾 Guardar Nuevo Trabajador", type="primary", use_container_width=True):
@@ -2135,6 +2382,8 @@ def dialogo_nuevo_trabajador():
                     "estado": "Activo",
                     "fecha_ingreso": hoy_co().strftime("%Y-%m-%d"),
                 }
+                if rol_nt == "admin_sergem" and st.session_state.get("col_jefe_pers_ok", False) and jef_nt != "(Según ciudad)":
+                    fila_p["jefe_zona"] = jef_nt
                 ok, err = insertar_sb("personal", fila_p)
                 if ok:
                     log_traza(
@@ -3098,7 +3347,7 @@ def render_tab_malla():
 
     if rol_actual == "admin_sergem":
         cf0, cf1, cf2, cf3, cf4 = st.columns([1.1, 1.0, 0.95, 1.3, 1.05])
-        jefes_opts = ["Todos"] + JEFES_ZONA_LISTA + ["Sin asignar"]
+        jefes_opts = ["Todos"] + obtener_lista_jefes_zona() + ["Sin asignar"]
         idx_j = jefes_opts.index(url_jefe) if url_jefe in jefes_opts else 0
         f_jefe = cf0.selectbox("👔 Jefe de Zona:", jefes_opts, index=idx_j, key="malla_f_jefe")
     else:
@@ -3155,6 +3404,8 @@ def render_tab_malla():
 
     if rol_actual in ("jefe_zona", "admin_sergem"):
         render_aviso_pendientes_malla(rol_actual, f_jefe)
+    if rol_actual == "admin_sergem":
+        render_alerta_sin_jefe_zona(rol_actual, mostrar_ruta=True)
 
     ba1, ba2, ba3, ba4 = st.columns([1.2, 1.15, 1.15, 1.35])
     if ba1.button("➕ Asignar / Editar Turno", type="primary", use_container_width=True):
@@ -3247,14 +3498,14 @@ def render_tab_malla():
                 act_p = act_p[act_p["ciudad"] == f_ciu]
             prog_dia = set(df_m[df_m["fecha"] == f_chk_s]["cedula"].astype(str).str.strip().tolist()) if not df_m.empty else set()
             libres = act_p[~act_p["cedula"].astype(str).str.strip().isin(prog_dia)].copy()
-            libres["Jefe de Zona"] = libres["ciudad"].apply(resolver_jefe_zona_por_ciudad)
+            libres["Jefe de Zona"] = libres.apply(lambda r: resolver_jefe_colaborador(r.get("ciudad"), jefe_override=r.get("jefe_zona"), cedula=r.get("cedula")), axis=1)
             c_d2.info(f"🟢 Hay **{len(libres)} colaborador(es) activos sin programación** el **{f_chk_s}** (filtro: {f_jefe} / {f_ciu}).")
             st.dataframe(libres[["Jefe de Zona", "cedula", "nombre_completo", "ciudad", "celular", "placa", "vehiculo", "cenco_base"]], use_container_width=True, hide_index=True)
 
         if not df_rango.empty:
             st.markdown("**Resumen por Jefe de Zona, Cliente y Ciudad (en el rango seleccionado)**")
             df_res_tmp = df_rango.copy()
-            df_res_tmp["jefe_zona"] = df_res_tmp["ciudad"].apply(resolver_jefe_zona_por_ciudad)
+            df_res_tmp["jefe_zona"] = df_res_tmp.apply(lambda r: resolver_jefe_colaborador(r.get("ciudad"), cedula=r.get("cedula")), axis=1)
             res_cc = (
                 df_res_tmp.groupby(["jefe_zona", "empresa_cliente", "ciudad"], as_index=False)
                 .agg(
@@ -3302,7 +3553,7 @@ def render_tab_prefactura(modo_auditor: bool = False):
     quincenas_disp = sorted(df_pref["Quincena"].unique().tolist(), reverse=True)
     if not modo_auditor:
         c0, c1, c2, c3, c4 = st.columns([1.05, 1.0, 1.0, 1.0, 1.0])
-        f_jefe = c0.selectbox("👔 Jefe de Zona:", ["Todos"] + JEFES_ZONA_LISTA + ["Sin asignar"], key="pf_f_jefe")
+        f_jefe = c0.selectbox("👔 Jefe de Zona:", ["Todos"] + obtener_lista_jefes_zona() + ["Sin asignar"], key="pf_f_jefe")
     else:
         c1, c2, c3, c4 = st.columns(4)
         f_jefe = "Todos"
@@ -3491,7 +3742,7 @@ def render_tab_marcaciones():
 
     if rol_actual == "admin_sergem":
         f0, f1, f2, f3 = st.columns([1.1, 1.05, 1.05, 1.4])
-        f_jefe = f0.selectbox("👔 Jefe de Zona:", ["Todos"] + JEFES_ZONA_LISTA + ["Sin asignar"], key="val_f_jefe")
+        f_jefe = f0.selectbox("👔 Jefe de Zona:", ["Todos"] + obtener_lista_jefes_zona() + ["Sin asignar"], key="val_f_jefe")
     else:
         f1, f2, f3 = st.columns([1.1, 1.1, 1.6])
         f_jefe = "Todos"
@@ -3615,7 +3866,7 @@ def render_tab_digitacion_rapida():
     df_c = filtrar_df_por_alcance_usuario(st.session_state.get("df_cencos", pd.DataFrame()), col_ciudad="ciudad", col_cenco="cenco")
 
     if rol_actual == "admin_sergem":
-        f_jefe_dig = st.selectbox("👔 Filtrar Colaboradores y CENCOs por Jefe de Zona:", ["Todos"] + JEFES_ZONA_LISTA + ["Sin asignar"], key="dig_f_jefe")
+        f_jefe_dig = st.selectbox("👔 Filtrar Colaboradores y CENCOs por Jefe de Zona:", ["Todos"] + obtener_lista_jefes_zona() + ["Sin asignar"], key="dig_f_jefe")
         df_p = filtrar_df_por_jefe_sel(df_p, f_jefe_dig, col_ciudad="ciudad")
         df_c = filtrar_df_por_jefe_sel(df_c, f_jefe_dig, col_ciudad="ciudad")
 
@@ -4647,7 +4898,7 @@ def render_tab_nomina_estadistica():
         return
 
     n1, n2 = st.columns([1.2, 1.2])
-    f_jefe_nom = n1.selectbox("👔 Jefe de Zona:", ["Todos"] + JEFES_ZONA_LISTA + ["Sin asignar"], key="nom_f_jefe")
+    f_jefe_nom = n1.selectbox("👔 Jefe de Zona:", ["Todos"] + obtener_lista_jefes_zona() + ["Sin asignar"], key="nom_f_jefe")
     aprob = filtrar_df_por_jefe_sel(aprob, f_jefe_nom, col_ciudad="ciudad")
     ciu_n = sorted(aprob["ciudad"].dropna().astype(str).unique().tolist()) if not aprob.empty else []
     f_ciu_nom = n2.selectbox("📍 Ciudad:", ["Todas"] + ciu_n, key="nom_f_ciu")
@@ -4658,7 +4909,7 @@ def render_tab_nomina_estadistica():
         st.info("No hay marcaciones aprobadas para el Jefe de Zona / Ciudad seleccionados.")
         return
 
-    aprob["jefe_zona"] = aprob["ciudad"].apply(resolver_jefe_zona_por_ciudad)
+    aprob["jefe_zona"] = aprob.apply(lambda r: resolver_jefe_colaborador(r.get("ciudad"), cedula=r.get("cedula")), axis=1)
     nom_tot = aprob.groupby(["jefe_zona", "cedula", "mensajero"], as_index=False).agg(
         dias_laborados=("fecha", "nunique"),
         turnos=("id_reg", "count"),
@@ -4693,17 +4944,308 @@ def render_tab_nomina_estadistica():
     st.dataframe(det_v.sort_values(by=["mensajero", "fecha"]), use_container_width=True, hide_index=True)
 
 
+@st.dialog("👔 Crear Nuevo Jefe de Zona", width="medium")
+def dialogo_nuevo_jefe_zona():
+    st.caption(
+        "Crea la cuenta de acceso de un nuevo Jefe de Zona en `usuarios_sistema` y asígnale sus ciudades o municipios "
+        "sin tener que tocar la base de datos. Quedará disponible de inmediato en todos los filtros y asignaciones."
+    )
+    df_u_all = st.session_state.get("df_usuarios", pd.DataFrame())
+    tabla_zonas_ok = st.session_state.get("tabla_zonas_ok", False)
+    if not tabla_zonas_ok:
+        st.warning(
+            "ℹ️ La tabla `public.zonas_ciudades` aún no existe en Supabase. Puedes crear el usuario aquí, "
+            "pero ejecuta el script `configurar_jefes_zona_y_asignacion.sql` para guardar y reasignar ciudades dinámicamente."
+        )
+
+    c1, c2 = st.columns([1.25, 1])
+    nom_j = c1.text_input("Nombre Completo del Jefe de Zona *:", placeholder="Ej. Carlos Andrés Mendoza", key="nj_nom")
+    sug_usr = ".".join(_normalizar_ciudad(nom_j).lower().split()[:2]) if _limpiar_txt(nom_j) else ""
+    usr_j = c2.text_input("Usuario de ingreso *:", value="", placeholder=sug_usr or "carlos.mendoza", key="nj_usr")
+    clave_j = st.text_input("Contraseña inicial *:", type="password", placeholder="Mínimo 4 caracteres", key="nj_pwd")
+
+    todas_ciu = _obtener_todas_ciudades_catalogo()
+    ciu_sel = st.multiselect(
+        "🗺️ Ciudades / municipios a cargo (opcional — puedes asignarlos ahora o después):",
+        options=todas_ciu,
+        default=[],
+        placeholder="Selecciona una o varias ciudades (ej. IBAGUE)",
+        key="nj_cius",
+    )
+    ciu_extra_txt = st.text_input(
+        "➕ Otras ciudades nuevas (opcional, separadas por coma):",
+        placeholder="Ej. ESPINAL, MELGAR, FLORENCIA",
+        key="nj_cius_extra",
+    )
+
+    ciudades_extra = [_normalizar_ciudad(x) for x in ciu_extra_txt.split(",") if _limpiar_txt(x)]
+    ciudades_final = sorted({_normalizar_ciudad(x) for x in ciu_sel if _limpiar_txt(x)} | set(ciudades_extra))
+
+    # Detectar ciudades que ya pertenecen a otro Jefe de Zona
+    conflictos = []
+    if ciudades_final:
+        for cn in ciudades_final:
+            j_act = resolver_jefe_zona_por_ciudad(cn)
+            if j_act != "Sin asignar":
+                conflictos.append((cn, j_act))
+
+    confirma_reasignar = True
+    if conflictos:
+        det_conf = ", ".join(f"**{cn}** (en {ja})" for cn, ja in conflictos)
+        st.warning(
+            f"⚠️ Las siguientes ciudades ya tienen otro Jefe de Zona asignado: {det_conf}. "
+            "Si confirmas la reasignación, pasarán al nuevo Jefe de Zona."
+        )
+        confirma_reasignar = st.checkbox(
+            "Sí, reasignar estas ciudades al nuevo Jefe de Zona",
+            value=False,
+            key="nj_conf_reasig",
+        )
+
+    if st.button("💾 Crear Jefe de Zona", type="primary", use_container_width=True, disabled=not confirma_reasignar, key="nj_btn_save"):
+        nom_ok = " ".join(_limpiar_txt(nom_j).split())
+        usr_ok = _limpiar_txt(usr_j).lower().replace(" ", "")
+        pwd_ok = _limpiar_txt(clave_j)
+        jefes_exist_norm = {_normalizar_ciudad(j): j for j in obtener_lista_jefes_zona()}
+        usrs_exist = set(df_u_all["usuario"].apply(lambda x: _limpiar_txt(x).lower()).tolist()) if not df_u_all.empty else set()
+
+        if not nom_ok or not usr_ok or len(pwd_ok) < 4:
+            st.error("Completa Nombre Completo, Usuario (sin espacios) y Contraseña (mínimo 4 caracteres).")
+        elif " " in _limpiar_txt(usr_j):
+            st.error("El usuario de ingreso no debe contener espacios (usa punto o guion bajo, ej. carlos.mendoza).")
+        elif usr_ok in usrs_exist:
+            st.error(f"⚠️ Ya existe un usuario con el login **`{usr_ok}`** en `usuarios_sistema`.")
+        elif _normalizar_ciudad(nom_ok) in jefes_exist_norm:
+            st.error(f"⚠️ Ya existe un Jefe de Zona llamado **`{jefes_exist_norm[_normalizar_ciudad(nom_ok)]}`**.")
+        else:
+            fila_u = {
+                "rol": "jefe_zona",
+                "usuario": usr_ok,
+                "clave": pwd_ok,
+                "nombre_mostrar": nom_ok,
+                "ciudad_asignada": ", ".join(ciudades_final) if ciudades_final else nom_ok,
+                "cenco_asignado": "Todos",
+                "estado": "Activo",
+            }
+            ok_u, err_u = insertar_sb("usuarios_sistema", fila_u)
+            if not ok_u:
+                st.error(f"Error creando usuario en `usuarios_sistema`: {err_u}")
+                return
+
+            actor_nom = _limpiar_txt(st.session_state.auth.get("nombre")) or "Sistema"
+            ahora_iso = ahora_co().isoformat()
+            warn_zc = ""
+            if ciudades_final:
+                if tabla_zonas_ok:
+                    filas_zc = [
+                        {
+                            "ciudad_norm": cn,
+                            "ciudad_nombre": cn,
+                            "jefe_zona": nom_ok,
+                            "actualizado_por": actor_nom,
+                            "actualizado_en": ahora_iso,
+                        }
+                        for cn in ciudades_final
+                    ]
+                    ok_z, err_z = upsert_zonas_ciudades_sb(filas_zc)
+                    if not ok_z:
+                        warn_zc = f" (Aviso: usuario creado, pero falló guardar ciudades en `zonas_ciudades`: {err_z})"
+                else:
+                    warn_zc = " (Aviso: ejecuta `configurar_jefes_zona_y_asignacion.sql` para persistir ciudades en `zonas_ciudades`.)"
+
+            log_traza(
+                modulo="Usuarios Sistema",
+                accion="CREAR_JEFE_ZONA",
+                tabla_afectada="usuarios_sistema",
+                registro_id=usr_ok,
+                ciudad=", ".join(ciudades_final) if ciudades_final else "SIN CIUDADES AUN",
+                jefe_zona=nom_ok,
+                descripcion=(
+                    f"Creó Jefe de Zona '{nom_ok}' (usuario: {usr_ok}) "
+                    f"| Ciudades: {', '.join(ciudades_final) if ciudades_final else 'Ninguna aún'}"
+                ),
+                detalle_nuevo={
+                    **{k: ("***" if k == "clave" else v) for k, v in fila_u.items()},
+                    "ciudades_asignadas": ciudades_final,
+                    "ciudades_reasignadas": [c for c, _ in conflictos],
+                },
+            )
+            cargar_todo(False)
+            res_txt = f"✅ Jefe de Zona **{nom_ok}** (`{usr_ok}`) creado correctamente"
+            if ciudades_final and not warn_zc:
+                res_txt += f" con **{len(ciudades_final)} ciudad(es)** asignada(s): {', '.join(ciudades_final)}."
+            else:
+                res_txt += "." + warn_zc
+            st.session_state["flash_msg"] = ("warning" if warn_zc else "success", res_txt)
+            st.rerun()
+
+
+def render_alerta_sin_jefe_zona(rol_actual: str, mostrar_ruta: bool = True):
+    """Alerta visible solo para admin_sergem cuando existen colaboradores sin Jefe de Zona asignado."""
+    if rol_actual != "admin_sergem":
+        return
+    df_p = st.session_state.get("df_personal", pd.DataFrame())
+    if df_p is None or df_p.empty:
+        return
+    j_res = df_p.apply(
+        lambda r: resolver_jefe_colaborador(r.get("ciudad"), jefe_override=r.get("jefe_zona"), cedula=r.get("cedula")),
+        axis=1,
+    )
+    df_sin = df_p[j_res == "Sin asignar"].copy()
+    if df_sin.empty:
+        return
+
+    n_tot = len(df_sin)
+    n_act = int((df_sin["estado"].astype(str) == "Activo").sum()) if "estado" in df_sin.columns else n_tot
+    cius_sin = sorted({_limpiar_txt(c).upper() or "(SIN CIUDAD)" for c in df_sin["ciudad"].tolist()}) if "ciudad" in df_sin.columns else []
+    muestra = [
+        f"{_limpiar_txt(r.get('nombre_completo'))} (`{_limpiar_txt(r.get('cedula'))}` — {_limpiar_txt(r.get('ciudad')).upper() or 'SIN CIUDAD'})"
+        for _, r in df_sin.sort_values(by=["estado", "ciudad", "nombre_completo"]).head(5).iterrows()
+    ]
+    extra = f" y **{n_tot - 5}** más" if n_tot > 5 else ""
+    ruta = " Corrígelo en **👥 6. Personal y Usuarios → Base Maestra de Personal** marcando *Solo sin Jefe de Zona*." if mostrar_ruta else ""
+    st.warning(
+        f"⚠️ Hay **{n_tot} colaborador(es)** sin Jefe de Zona asignado (**{n_act} activo(s)** | ciudades: **{', '.join(cius_sin)}**): "
+        f"{', '.join(muestra)}{extra}. Mientras estén `Sin asignar`, ningún Jefe de Zona los verá en su panel.{ruta}"
+    )
+
+
+def render_bloque_zonas_ciudades():
+    """Permite al Admin ver, reasignar o agregar ciudades/municipios por Jefe de Zona desde la app."""
+    with st.expander("🗺️ Cobertura Regional: Ciudades por Jefe de Zona (`zonas_ciudades`)", expanded=False):
+        if not st.session_state.get("tabla_zonas_ok", False):
+            st.info(
+                "Para gestionar dinámicamente qué ciudades pertenecen a cada Jefe de Zona desde la interfaz, "
+                "ejecuta primero el script `configurar_jefes_zona_y_asignacion.sql` en Supabase y pulsa **🔄 Sincronizar Supabase**."
+            )
+            return
+
+        jefes_disp = obtener_lista_jefes_zona()
+        st.caption(
+            "Asigna cada ciudad o municipio al Jefe de Zona correspondiente. Todos los módulos (Matriz, Marcaciones, "
+            "Digitación Rápida, Prefactura, Nómina y Tarifas) usan esta configuración al instante."
+        )
+        with st.form("f_add_ciudad_zona"):
+            ca1, ca2, ca3 = st.columns([1.4, 1.3, 0.9])
+            ciu_new = ca1.text_input("Ciudad / municipio a agregar o reasignar:", placeholder="Ej. IBAGUE, ESPINAL, MELGAR")
+            jefe_new = ca2.selectbox("Asignar al Jefe de Zona:", jefes_disp)
+            with ca3:
+                st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+                sub_cz = st.form_submit_button("➕ Guardar Ciudad", type="primary", use_container_width=True)
+            if sub_cz:
+                cn_ok = _normalizar_ciudad(ciu_new)
+                if not cn_ok:
+                    st.error("Escribe el nombre de la ciudad o municipio.")
+                else:
+                    actor_nom = _limpiar_txt(st.session_state.auth.get("nombre")) or "Sistema"
+                    ok_z, err_z = upsert_zonas_ciudades_sb([{
+                        "ciudad_norm": cn_ok,
+                        "ciudad_nombre": cn_ok,
+                        "jefe_zona": jefe_new,
+                        "actualizado_por": actor_nom,
+                        "actualizado_en": ahora_co().isoformat(),
+                    }])
+                    if ok_z:
+                        log_traza(
+                            modulo="Usuarios Sistema",
+                            accion="ASIGNAR_CIUDAD_ZONA",
+                            tabla_afectada="zonas_ciudades",
+                            registro_id=cn_ok,
+                            ciudad=cn_ok,
+                            jefe_zona=jefe_new,
+                            descripcion=f"Asignó ciudad {cn_ok} al Jefe de Zona {jefe_new}",
+                            detalle_nuevo={"ciudad_norm": cn_ok, "jefe_zona": jefe_new},
+                        )
+                        cargar_todo(False)
+                        st.session_state["flash_msg"] = ("success", f"✅ Ciudad **{cn_ok}** asignada a **{jefe_new}**.")
+                        st.rerun()
+                    else:
+                        st.error(f"Error: {err_z}")
+
+        df_zc = st.session_state.get("df_zonas_ciudades", pd.DataFrame()).copy()
+        if df_zc.empty:
+            st.info("No hay ciudades registradas en `zonas_ciudades`.")
+            return
+
+        fz1, fz2 = st.columns([1.2, 1.8])
+        f_jz = fz1.selectbox("Filtrar Jefe de Zona:", ["Todos"] + jefes_disp, key="zc_f_jefe")
+        f_bz = fz2.text_input("🔎 Buscar ciudad:", key="zc_f_busq").strip().upper()
+        df_zc_v = df_zc.copy()
+        df_zc_v["jefe_zona"] = df_zc_v["jefe_zona"].apply(_canonizar_jefe_zona)
+        if f_jz != "Todos":
+            df_zc_v = df_zc_v[df_zc_v["jefe_zona"] == f_jz]
+        if f_bz:
+            df_zc_v = df_zc_v[df_zc_v["ciudad_norm"].astype(str).str.contains(f_bz, na=False)]
+
+        df_zc_ed_src = df_zc_v[["ciudad_norm", "ciudad_nombre", "jefe_zona"]].sort_values(by=["jefe_zona", "ciudad_nombre"]).reset_index(drop=True)
+        ed_ver = st.session_state.get("ed_ver", 0)
+        ed_zc = st.data_editor(
+            df_zc_ed_src,
+            use_container_width=True,
+            hide_index=True,
+            disabled=["ciudad_norm", "ciudad_nombre"],
+            column_config={
+                "ciudad_norm": st.column_config.TextColumn("Código / Clave", disabled=True, width="medium"),
+                "ciudad_nombre": st.column_config.TextColumn("Ciudad / Municipio", disabled=True, width="medium"),
+                "jefe_zona": st.column_config.SelectboxColumn("Jefe de Zona", options=jefes_disp, required=True, width="large"),
+            },
+            key=f"ed_zonas_ciudades_{ed_ver}_{f_jz}_{f_bz}",
+        )
+        if st.button("💾 Guardar Cambios en Ciudades / Zonas", type="primary", key="btn_save_zc"):
+            mapa_orig_zc = {_limpiar_txt(ro["ciudad_norm"]): _limpiar_txt(ro["jefe_zona"]) for _, ro in df_zc_ed_src.iterrows()}
+            actor_nom = _limpiar_txt(st.session_state.auth.get("nombre")) or "Sistema"
+            ahora_iso = ahora_co().isoformat()
+            filas_upd = []
+            evs_zc = []
+            for _, rn in ed_zc.iterrows():
+                cn = _limpiar_txt(rn["ciudad_norm"])
+                j_old = mapa_orig_zc.get(cn, "")
+                j_new = _canonizar_jefe_zona(rn["jefe_zona"])
+                if j_new and j_new != j_old:
+                    filas_upd.append({
+                        "ciudad_norm": cn,
+                        "ciudad_nombre": cn,
+                        "jefe_zona": j_new,
+                        "actualizado_por": actor_nom,
+                        "actualizado_en": ahora_iso,
+                    })
+                    evs_zc.append({
+                        "modulo": "Usuarios Sistema",
+                        "accion": "ASIGNAR_CIUDAD_ZONA",
+                        "tabla_afectada": "zonas_ciudades",
+                        "registro_id": cn,
+                        "ciudad": cn,
+                        "jefe_zona": j_new,
+                        "descripcion": f"Reasignó ciudad {cn} de '{j_old}' a '{j_new}'",
+                        "detalle_anterior": {"jefe_zona": j_old},
+                        "detalle_nuevo": {"jefe_zona": j_new},
+                    })
+            if not filas_upd:
+                st.info("No se detectaron cambios en la asignación de ciudades.")
+            else:
+                ok_z, err_z = upsert_zonas_ciudades_sb(filas_upd)
+                if ok_z:
+                    log_traza_lote(evs_zc)
+                    cargar_todo(False)
+                    st.session_state["flash_msg"] = ("success", f"✅ Se actualizaron **{len(filas_upd)} ciudad(es)** en Cobertura Regional.")
+                    st.rerun()
+                else:
+                    st.error(f"Error: {err_z}")
+
+
 def render_tab_personal_y_usuarios():
     mostrar_flash()
     st.subheader("👥 Personal Operativo y Usuarios del Sistema")
 
-    ba_p1, ba_p2, ba_p3, _ = st.columns([1.2, 1.35, 1.3, 0.9])
+    ba_p1, ba_p2, ba_p3, ba_p4 = st.columns([1.15, 1.25, 1.2, 1.15])
     if ba_p1.button("👤 + Nuevo Trabajador", type="primary", use_container_width=True, key="btn_adm_new_trab"):
         dialogo_nuevo_trabajador()
     if ba_p2.button("🔄 Retirar / Reactivar Trabajador", use_container_width=True, key="btn_adm_ret_reing"):
         dialogo_gestion_estado_trabajador()
     if ba_p3.button("🏢 + Nuevo Cliente / CENCO", use_container_width=True, key="btn_adm_new_cli"):
         dialogo_nuevo_cliente()
+    if ba_p4.button("👔 + Nuevo Jefe de Zona", type="primary", use_container_width=True, key="btn_adm_new_jefe"):
+        dialogo_nuevo_jefe_zona()
 
     with st.expander("🔑 Usuarios del Sistema (`usuarios_sistema`: Admin, Jefes de Zona, Encargados de Punto, Auditores)", expanded=True):
         df_u = st.session_state.get("df_usuarios", pd.DataFrame())
@@ -4795,10 +5337,18 @@ def render_tab_personal_y_usuarios():
             veh_p = p5.selectbox("Vehículo:", VEHICULOS_CATALOGO)
             cel_p = p6.text_input("Celular:")
             pla_p = p7.text_input("Placa:")
-            p8, p9, p10 = st.columns(3)
-            vinc_p = p8.selectbox("Vinculación:", ["Fijo / Planta", "Prestación de Servicios"])
-            cc_p = p9.text_input("CENCO Base:")
-            est_p = p10.selectbox("Estado:", ["Activo", "Liquidado / Retirado", "Inactivo"])
+            if st.session_state.get("col_jefe_pers_ok", False):
+                p8, p9, p10, p11 = st.columns(4)
+                vinc_p = p8.selectbox("Vinculación:", ["Fijo / Planta", "Prestación de Servicios"])
+                cc_p = p9.text_input("CENCO Base:")
+                est_p = p10.selectbox("Estado:", ["Activo", "Liquidado / Retirado", "Inactivo"])
+                jef_adm_p = p11.selectbox("Jefe de Zona:", ["(Según ciudad)"] + obtener_lista_jefes_zona())
+            else:
+                p8, p9, p10 = st.columns(3)
+                vinc_p = p8.selectbox("Vinculación:", ["Fijo / Planta", "Prestación de Servicios"])
+                cc_p = p9.text_input("CENCO Base:")
+                est_p = p10.selectbox("Estado:", ["Activo", "Liquidado / Retirado", "Inactivo"])
+                jef_adm_p = "(Según ciudad)"
             if st.form_submit_button("💾 Guardar / Actualizar Colaborador", type="primary", use_container_width=True):
                 ced_ok = _limpiar_txt(ced_p.replace(".", ""))
                 nom_ok = _limpiar_txt(nom_p).upper()
@@ -4825,6 +5375,8 @@ def render_tab_personal_y_usuarios():
                         "cenco_base": _limpiar_txt(cc_p) or None,
                         "estado": est_p,
                     }
+                    if st.session_state.get("col_jefe_pers_ok", False):
+                        fila_adm_p["jefe_zona"] = None if jef_adm_p == "(Según ciudad)" else jef_adm_p
                     ok, err = upsert_sb("personal", [fila_adm_p], on_conflict="cedula")
                     if ok:
                         acc_p = "ACTUALIZAR_PERSONAL" if reg_prev is not None else "CREAR_PERSONAL"
@@ -4855,28 +5407,179 @@ def render_tab_personal_y_usuarios():
                     else:
                         st.error(f"Error: {err}")
 
+    render_bloque_zonas_ciudades()
     render_bloque_pendientes_malla(contexto_key="admin", expanded_default=False)
     st.markdown("### 👷 Base Maestra de Personal (`personal`)")
+    render_alerta_sin_jefe_zona(_limpiar_txt(st.session_state.auth.get("rol")).lower(), mostrar_ruta=False)
     df_p_all = st.session_state.get("df_personal", pd.DataFrame()).copy()
     if not df_p_all.empty:
-        df_p_all["jefe_zona"] = df_p_all["ciudad"].apply(resolver_jefe_zona_por_ciudad)
-        fp1, fp2, fp3, fp4 = st.columns([1.1, 1.0, 1.0, 1.4])
-        f_j_p = fp1.selectbox("👔 Jefe de Zona:", ["Todos"] + JEFES_ZONA_LISTA + ["Sin asignar"], key="pers_f_jefe")
+        col_jefe_pers_ok = st.session_state.get("col_jefe_pers_ok", False)
+        df_p_all["jefe_zona"] = df_p_all.apply(
+            lambda r: resolver_jefe_colaborador(r.get("ciudad"), jefe_override=r.get("jefe_zona"), cedula=r.get("cedula")),
+            axis=1,
+        )
+        jefes_lista_act = obtener_lista_jefes_zona()
+        fp1, fp2, fp3, fp4, fp5 = st.columns([1.1, 0.95, 0.95, 1.3, 1.0])
+        f_j_p = fp1.selectbox("👔 Jefe de Zona:", ["Todos"] + jefes_lista_act + ["Sin asignar"], key="pers_f_jefe")
         df_pv = filtrar_df_por_jefe_sel(df_p_all, f_j_p, col_ciudad="ciudad")
         f_c_p = fp2.selectbox("📍 Ciudad:", ["Todas"] + sorted(df_pv["ciudad"].dropna().astype(str).unique().tolist()), key="pers_f_ciu")
         f_e_p = fp3.selectbox("📋 Estado:", ["Todos", "Activo", "Liquidado / Retirado", "Inactivo"], key="pers_f_est")
         f_b_p = fp4.text_input("🔎 Buscar por Nombre / Cédula:", key="pers_f_busq").strip().lower()
+        with fp5:
+            st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+            solo_sin_jz = st.checkbox("⚠️ Solo sin Jefe", value=False, key="pers_solo_sin_jz")
         if f_c_p != "Todas":
             df_pv = df_pv[df_pv["ciudad"] == f_c_p]
         if f_e_p != "Todos":
             df_pv = df_pv[df_pv["estado"] == f_e_p]
+        if solo_sin_jz:
+            df_pv = df_pv[df_pv["jefe_zona"] == "Sin asignar"]
         if f_b_p:
             df_pv = df_pv[
                 df_pv["nombre_completo"].astype(str).str.lower().str.contains(f_b_p, na=False)
                 | df_pv["cedula"].astype(str).str.lower().str.contains(f_b_p, na=False)
             ]
-        st.caption(f"Mostrando **{len(df_pv)}** de **{len(df_p_all)}** colaboradores registrados.")
-        st.dataframe(df_pv, use_container_width=True, hide_index=True)
+
+        orden_pref = [
+            "cedula", "nombre_completo", "ciudad", "jefe_zona", "estado", "vehiculo",
+            "vinculacion", "cenco_base", "celular", "placa", "pin",
+            "fecha_ingreso", "fecha_corte", "id", "creado_en",
+        ]
+        cols_mostrar = [c for c in orden_pref if c in df_pv.columns] + [c for c in df_pv.columns if c not in orden_pref]
+        df_pv_edit = df_pv[cols_mostrar].sort_values(by=["jefe_zona", "ciudad", "nombre_completo"]).reset_index(drop=True).copy()
+        opciones_jefe_ed = ["Sin asignar"] + jefes_lista_act
+
+        st.caption(
+            f"Mostrando **{len(df_pv_edit)}** de **{len(df_p_all)}** colaboradores registrados. "
+            "Haz doble clic en la celda **`jefe_zona`** para asignar o cambiar el Jefe de Zona y pulsa **💾 Guardar Asignación de Jefe de Zona** "
+            "(si vuelves a elegir `Sin asignar`, el colaborador heredará el jefe de su ciudad si esta tiene uno asignado)."
+        )
+        if not col_jefe_pers_ok:
+            st.info(
+                "ℹ️ Para guardar el campo `jefe_zona` directamente desde esta tabla, ejecuta primero el script "
+                "`configurar_jefes_zona_y_asignacion.sql` en Supabase y pulsa **🔄 Sincronizar Supabase**."
+            )
+
+        ed_ver = st.session_state.get("ed_ver", 0)
+        ed_pv = st.data_editor(
+            df_pv_edit,
+            use_container_width=True,
+            hide_index=True,
+            disabled=[c for c in cols_mostrar if c != "jefe_zona"],
+            column_config={
+                "jefe_zona": st.column_config.SelectboxColumn(
+                    "jefe_zona",
+                    options=opciones_jefe_ed,
+                    required=True,
+                    help="Selecciona el Jefe de Zona responsable de este colaborador.",
+                    width="medium",
+                ),
+            },
+            key=f"ed_base_personal_adm_{ed_ver}_{f_j_p}_{f_c_p}_{f_e_p}_{f_b_p}_{solo_sin_jz}",
+        )
+
+        cb_z1, cb_z2 = st.columns([2.2, 1.1])
+        asignar_ciu_auto = cb_z1.checkbox(
+            "🗺️ Si la ciudad no tiene Jefe de Zona aún (ej. IBAGUE), asignarla también en Cobertura Regional (`zonas_ciudades`)",
+            value=True,
+            key="chk_auto_asignar_ciu_jz",
+            disabled=not (col_jefe_pers_ok and st.session_state.get("tabla_zonas_ok", False)),
+        )
+        if cb_z2.button(
+            "💾 Guardar Asignación de Jefe de Zona",
+            type="primary",
+            use_container_width=True,
+            key="btn_guardar_jefe_pers_adm",
+            disabled=not col_jefe_pers_ok,
+        ):
+            mapa_orig_jp = {
+                _limpiar_txt(ro["cedula"]): (_limpiar_txt(ro["jefe_zona"]), _limpiar_txt(ro.get("ciudad")).upper(), _limpiar_txt(ro.get("nombre_completo")))
+                for _, ro in df_pv_edit.iterrows()
+            }
+            cambios_jp = 0
+            errores_jp = []
+            eventos_jp = []
+            ciudades_auto_map: dict[str, set[str]] = {}
+
+            for _, rn in ed_pv.iterrows():
+                ced_r = _limpiar_txt(rn.get("cedula"))
+                if not ced_r or ced_r not in mapa_orig_jp:
+                    continue
+                j_old, ciu_r, nom_r = mapa_orig_jp[ced_r]
+                j_new = _canonizar_jefe_zona(rn.get("jefe_zona")) or "Sin asignar"
+                if j_new == j_old:
+                    continue
+                payload_j = {"jefe_zona": None if j_new == "Sin asignar" else j_new}
+                ok_j, err_j = actualizar_personal_sb(ced_r, payload_j)
+                if ok_j:
+                    cambios_jp += 1
+                    eventos_jp.append({
+                        "modulo": "Personal",
+                        "accion": "ASIGNAR_JEFE_ZONA",
+                        "tabla_afectada": "personal",
+                        "registro_id": ced_r,
+                        "ciudad": ciu_r or "NACIONAL",
+                        "jefe_zona": j_new if j_new != "Sin asignar" else "Nacional",
+                        "descripcion": f"Cambió Jefe de Zona de {nom_r} ({ced_r} — {ciu_r}) de '{j_old}' a '{j_new}'",
+                        "detalle_anterior": {"jefe_zona": j_old},
+                        "detalle_nuevo": {"jefe_zona": j_new},
+                    })
+                    if asignar_ciu_auto and j_new != "Sin asignar" and ciu_r:
+                        ciu_n = _normalizar_ciudad(ciu_r)
+                        if ciu_n and resolver_jefe_zona_por_ciudad(ciu_n) == "Sin asignar":
+                            ciudades_auto_map.setdefault(ciu_n, set()).add(j_new)
+                else:
+                    errores_jp.append(f"Cédula {ced_r} ({nom_r}): {err_j}")
+
+            cius_guardadas = []
+            cius_conflicto = []
+            if asignar_ciu_auto and st.session_state.get("tabla_zonas_ok", False) and ciudades_auto_map:
+                actor_nom = _limpiar_txt(st.session_state.auth.get("nombre")) or "Sistema"
+                ahora_iso = ahora_co().isoformat()
+                filas_zc_auto = []
+                for ciu_n, jefes_set in ciudades_auto_map.items():
+                    if len(jefes_set) == 1:
+                        j_uni = next(iter(jefes_set))
+                        filas_zc_auto.append({
+                            "ciudad_norm": ciu_n,
+                            "ciudad_nombre": ciu_n,
+                            "jefe_zona": j_uni,
+                            "actualizado_por": actor_nom,
+                            "actualizado_en": ahora_iso,
+                        })
+                        cius_guardadas.append(f"{ciu_n} → {j_uni}")
+                        eventos_jp.append({
+                            "modulo": "Usuarios Sistema",
+                            "accion": "ASIGNAR_CIUDAD_ZONA",
+                            "tabla_afectada": "zonas_ciudades",
+                            "registro_id": ciu_n,
+                            "ciudad": ciu_n,
+                            "jefe_zona": j_uni,
+                            "descripcion": f"Asignó automáticamente ciudad sin dueño {ciu_n} al Jefe de Zona {j_uni}",
+                            "detalle_nuevo": {"ciudad_norm": ciu_n, "jefe_zona": j_uni},
+                        })
+                    else:
+                        cius_conflicto.append(f"{ciu_n} (elegiste varios jefes distintos)")
+                if filas_zc_auto:
+                    ok_za, err_za = upsert_zonas_ciudades_sb(filas_zc_auto)
+                    if not ok_za:
+                        errores_jp.append(f"Error guardando ciudades automáticas: {err_za}")
+                        cius_guardadas = []
+
+            if errores_jp:
+                st.error(" | ".join(errores_jp))
+            if cambios_jp > 0:
+                log_traza_lote(eventos_jp)
+                cargar_todo(False)
+                msg_ok = f"✅ Se actualizó el Jefe de Zona de **{cambios_jp}** colaborador(es)."
+                if cius_guardadas:
+                    msg_ok += f" También se asignó la cobertura regional: **{', '.join(cius_guardadas)}**."
+                if cius_conflicto:
+                    msg_ok += f" (No se asignó automáticamente la ciudad {', '.join(cius_conflicto)}.)"
+                st.session_state["flash_msg"] = ("warning" if (errores_jp or cius_conflicto) else "success", msg_ok)
+                st.rerun()
+            elif not errores_jp:
+                st.info("No se detectaron cambios nuevos en la columna `jefe_zona`.")
     else:
         st.info("Sin registros en `personal`.")
 
@@ -4889,7 +5592,7 @@ def render_tab_tarifas():
         "Jornada Productiva Base (horas/día):", min_value=4.0, max_value=12.0,
         value=float(st.session_state.jornada_base), step=0.5,
     )
-    f_jefe_tar = c_t2.selectbox("👔 Filtrar CENCOs por Jefe de Zona:", ["Todos"] + JEFES_ZONA_LISTA + ["Sin asignar"], key="tar_f_jefe")
+    f_jefe_tar = c_t2.selectbox("👔 Filtrar CENCOs por Jefe de Zona:", ["Todos"] + obtener_lista_jefes_zona() + ["Sin asignar"], key="tar_f_jefe")
 
     df_c_all = st.session_state.get("df_cencos", pd.DataFrame())
     df_c = filtrar_df_por_jefe_sel(df_c_all, f_jefe_tar, col_ciudad="ciudad")
@@ -5111,6 +5814,6 @@ else:
                 render_tab_trazabilidad(
                     sb=obtener_sb(),
                     hoy_co_fn=hoy_co,
-                    jefes_zona_lista=JEFES_ZONA_LISTA,
+                    jefes_zona_lista=obtener_lista_jefes_zona(),
                     generar_excel_fn=generar_excel_estilizado,
                 )
