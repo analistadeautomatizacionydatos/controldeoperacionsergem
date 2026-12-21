@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from supabase import Client, create_client
@@ -121,16 +122,19 @@ CIUDADES_CANONICAS_ZONA = {
 }
 
 PLANTILLAS_TURNO = {
-    "07:00 - 16:00 (Mañana 9h)": (time(7, 0), time(16, 0)),
-    "07:30 - 16:30 (Mañana 9h)": (time(7, 30), time(16, 30)),
-    "08:00 - 16:00 (Mañana 8h)": (time(8, 0), time(16, 0)),
-    "08:00 - 17:00 (Mañana 9h)": (time(8, 0), time(17, 0)),
-    "09:00 - 17:00 (Mañana 8h)": (time(9, 0), time(17, 0)),
-    "10:00 - 18:00 (Intermedio 8h)": (time(10, 0), time(18, 0)),
-    "10:00 - 19:00 (Intermedio 9h)": (time(10, 0), time(19, 0)),
-    "11:00 - 20:00 (Intermedio 9h)": (time(11, 0), time(20, 0)),
-    "12:00 - 21:00 (Tarde 9h)": (time(12, 0), time(21, 0)),
-    "13:00 - 21:00 (Tarde 8h)": (time(13, 0), time(21, 0)),
+    "7 A 3 | 07:00 - 15:00 (7h + 1h almuerzo)": (time(7, 0), time(15, 0)),
+    "8 A 4 | 08:00 - 16:00 (7h + 1h almuerzo)": (time(8, 0), time(16, 0)),
+    "9 A 5 | 09:00 - 17:00 (7h + 1h almuerzo)": (time(9, 0), time(17, 0)),
+    "10 A 6 | 10:00 - 18:00 (7h + 1h almuerzo)": (time(10, 0), time(18, 0)),
+    "11 A 7 | 11:00 - 19:00 (7h + 1h almuerzo)": (time(11, 0), time(19, 0)),
+    "12 A 8 | 12:00 - 20:00 (7h + 1h almuerzo)": (time(12, 0), time(20, 0)),
+    "07:00 - 16:00 (8h + 1h almuerzo)": (time(7, 0), time(16, 0)),
+    "07:30 - 16:30 (8h + 1h almuerzo)": (time(7, 30), time(16, 30)),
+    "08:00 - 17:00 (8h + 1h almuerzo)": (time(8, 0), time(17, 0)),
+    "10:00 - 19:00 (8h + 1h almuerzo)": (time(10, 0), time(19, 0)),
+    "11:00 - 20:00 (8h + 1h almuerzo)": (time(11, 0), time(20, 0)),
+    "12:00 - 21:00 (8h + 1h almuerzo)": (time(12, 0), time(21, 0)),
+    "13:00 - 21:00 (7h + 1h almuerzo)": (time(13, 0), time(21, 0)),
     "08:00 - 12:00 (Media Jornada AM)": (time(8, 0), time(12, 0)),
     "14:00 - 18:00 (Media Jornada PM)": (time(14, 0), time(18, 0)),
     "Personalizado": None,
@@ -474,15 +478,40 @@ st.markdown(
     .leg-item { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; color: #1E293B; }
     .leg-dot { width: 12px; height: 12px; border-radius: 3px; display: inline-block; border: 1px solid rgba(0,0,0,0.12); }
 
+    .malla-nav-bar {
+        display: flex; align-items: center; justify-content: space-between;
+        gap: 8px; flex-wrap: wrap;
+        background: #F8FAFC; border: 1px solid #CBD5E1; border-bottom: none;
+        border-radius: 10px 10px 0 0; padding: 6px 10px;
+    }
+    .malla-nav-group { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+    .malla-nav-btn {
+        background: #FFFFFF; color: #0F2942; border: 1px solid #CBD5E1;
+        border-radius: 6px; padding: 3px 10px; font-size: 12px; font-weight: 700;
+        cursor: pointer; line-height: 1.3; transition: all 0.12s ease;
+        user-select: none;
+    }
+    .malla-nav-btn:hover { background: #0F2942; color: #FFFFFF; border-color: #0F2942; }
+    .malla-nav-hint { font-size: 11.5px; color: #475569; font-weight: 600; }
+    .malla-top-scroll {
+        width: 100%; overflow-x: auto; overflow-y: hidden;
+        height: 14px; background: #F1F5F9;
+        border-left: 1px solid #CBD5E1; border-right: 1px solid #CBD5E1;
+    }
+    .malla-top-scroll-inner { height: 1px; }
     .malla-scroll-box {
         width: 100%;
         max-height: 67vh;
         min-height: 460px;
         overflow: auto;
         border: 1px solid #CBD5E1;
-        border-radius: 10px;
+        border-radius: 0 0 10px 10px;
         background: #FFFFFF;
         box-shadow: 0 3px 10px rgba(15, 41, 66, 0.07);
+        outline: none;
+    }
+    .malla-scroll-box:focus {
+        box-shadow: 0 0 0 2px #1E4E79;
     }
     .malla-scroll-box.malla-tall { max-height: 78vh; min-height: 560px; }
 
@@ -984,14 +1013,35 @@ def calcular_jornada(
     }
 
 
-def _calcular_horas_prog(fecha_str: str, h_ini, h_fin, tipo_nov: str) -> dict:
+def _calcular_horas_prog(fecha_str: str, h_ini, h_fin, tipo_nov: str, obs_malla: str = "") -> dict:
     if _limpiar_txt(tipo_nov).upper() not in ("TURNO", "APOYO") or not _limpiar_txt(h_ini) or not _limpiar_txt(h_fin):
         return {"hrs": 0.0, "ext": 0.0, "noc": 0.0, "df": 0.0}
     try:
         f_dt = datetime.strptime(str(fecha_str)[:10], "%Y-%m-%d").date()
         t_i = datetime.strptime(_limpiar_txt(h_ini)[:5], "%H:%M").time()
         t_f = datetime.strptime(_limpiar_txt(h_fin)[:5], "%H:%M").time()
-        calc = calcular_jornada(f_dt, t_i, None, None, t_f, st.session_state.jornada_base, sin_almuerzo=True)
+
+        dt_i = datetime.combine(f_dt, t_i)
+        dt_f = datetime.combine(f_dt, t_f)
+        if dt_f < dt_i:
+            dt_f += timedelta(days=1)
+        horas_brutas = (dt_f - dt_i).total_seconds() / 3600.0
+
+        obs_u = _limpiar_txt(obs_malla).upper()
+        sin_alm = ("SIN ALMUERZO" in obs_u) or ("TURNO DERECHO" in obs_u) or (horas_brutas < 6.0)
+        if sin_alm:
+            h_sa, h_ra = None, None
+        else:
+            # Descuenta 1 hora de almuerzo incluida en el horario (ubicada en la mitad del turno)
+            dt_mid = dt_i + (dt_f - dt_i) / 2
+            h_sa = (dt_mid - timedelta(minutes=30)).time()
+            h_ra = (dt_mid + timedelta(minutes=30)).time()
+
+        calc = calcular_jornada(
+            f_dt, t_i, h_sa, h_ra, t_f,
+            st.session_state.jornada_base,
+            sin_almuerzo=sin_alm,
+        )
         return {
             "hrs": calc["horas_netas"],
             "ext": max(0.0, calc["horas_extras"]),
@@ -1159,7 +1209,7 @@ def generar_excel_matriz_colorizada(df_rango: pd.DataFrame, fechas_rango: list[s
                     cobertura_dia[fs] += 1
                     cnt_turnos += 1
                     cell.value = f"{hi}-{hf}\n{pv[:14]}" if (hi and hf) else nov
-                    ch = _calcular_horas_prog(fs, hi, hf, nov)
+                    ch = _calcular_horas_prog(fs, hi, hf, nov, r.get("observacion_malla", ""))
                     tot_hrs += ch["hrs"]
                     tot_ext += ch["ext"]
                     tot_noc += ch["noc"]
@@ -1455,20 +1505,27 @@ def dialogo_editar_celda(cedula_ini: str | None = None, fecha_ini_str: str | Non
     ciu_def = _limpiar_txt(reg_actual.get("ciudad")).upper() if reg_actual is not None else ciu_pers
     obs_def = _limpiar_txt(reg_actual.get("observacion_malla")) if reg_actual is not None else ""
     hi_def = _parse_time_safe(reg_actual.get("hora_prog_inicio") if reg_actual is not None else None, time(8, 0))
-    hf_def = _parse_time_safe(reg_actual.get("hora_prog_fin") if reg_actual is not None else None, time(17, 0))
+    hf_def = _parse_time_safe(reg_actual.get("hora_prog_fin") if reg_actual is not None else None, time(16, 0))
 
-    c1, c2, c3 = st.columns([1.2, 1.4, 0.7])
+    c1, c2, c3 = st.columns([1.1, 1.6, 0.65])
     tipo_nov = c1.selectbox("📌 Concepto / Novedad:", TIPOS_NOVEDAD, index=TIPOS_NOVEDAD.index(nov_def))
     bloque_sel = c3.number_input("Bloque:", min_value=1, max_value=2, value=1, step=1, help="Usa 1 para turno normal o 2 si es turno partido")
 
     if tipo_nov in ("TURNO", "APOYO"):
-        preset = c2.selectbox("⚡ Turno rápido (Plantilla):", list(PLANTILLAS_TURNO.keys()), index=len(PLANTILLAS_TURNO) - 1)
+        preset_keys = list(PLANTILLAS_TURNO.keys())
+        idx_preset = len(preset_keys) - 1
+        for i_pr, k_pr in enumerate(preset_keys):
+            if PLANTILLAS_TURNO[k_pr] == (hi_def, hf_def):
+                idx_preset = i_pr
+                break
+        preset = c2.selectbox("⚡ Turno rápido (Plantilla):", preset_keys, index=idx_preset)
         if PLANTILLAS_TURNO[preset] is not None:
             hi_def, hf_def = PLANTILLAS_TURNO[preset]
 
         ch1, ch2 = st.columns(2)
         h_ini_sel = ch1.time_input("Hora Inicio:", value=hi_def, key=f"dlg_hi_{preset}_{ced_sel}_{f_base}")
         h_fin_sel = ch2.time_input("Hora Fin:", value=hf_def, key=f"dlg_hf_{preset}_{ced_sel}_{f_base}")
+        st.caption("⏱️ Los horarios de 6 horas o más incluyen 1 hora de almuerzo (ej. 7 A 3, 8 A 4, 9 A 5, 10 A 6, 11 A 7, 12 A 8 = **7.0h laboradas**).")
 
         ops_cc = {"(Mantener actual / Escribir manual)": None}
         if not df_c.empty:
@@ -1504,8 +1561,8 @@ def dialogo_editar_celda(cedula_ini: str | None = None, fecha_ini_str: str | Non
         emp_in, pv_in, cc_in, ciu_in = (emp_def or "Grupo Éxito"), (pv_def or ciu_pers), cc_def, (ciu_def or ciu_pers)
 
     st.markdown("---")
-    st.markdown("**📅 Rango de aplicación (Desde cuándo hasta cuándo aplicar esta programación):**")
-    cr1, cr2, cr3 = st.columns([1, 1, 1.2])
+    st.markdown("**📅 Rango de aplicación y día(s) de descanso:**")
+    cr1, cr2, cr3 = st.columns([1, 1, 1.5])
 
     key_fd = f"dlg_fdesde_{ced_sel}_{f_base}"
     key_fh = f"dlg_fhasta_{ced_sel}_{f_base}"
@@ -1516,18 +1573,40 @@ def dialogo_editar_celda(cedula_ini: str | None = None, fecha_ini_str: str | Non
     if key_fh not in st.session_state or st.session_state[key_fh] < f_desde:
         st.session_state[key_fh] = f_desde
     f_hasta = cr2.date_input("Aplicar HASTA:", min_value=f_desde, key=key_fh)
-    excluir_dom = cr3.checkbox("Omitir domingos en el rango", value=False)
+
+    if tipo_nov in ("TURNO", "APOYO"):
+        dias_descanso_sel = cr3.multiselect(
+            "🛌 Día(s) de descanso en el rango:",
+            options=DIAS_ES,
+            default=[],
+            placeholder="Ninguno (programar todos los días)",
+            help="Selecciona el día o los días en que descansa esta persona (ej. Lunes, Martes, Domingo...). Se marcarán automáticamente como DESCANSO.",
+            key=f"dlg_desc_{ced_sel}_{f_base}",
+        )
+    else:
+        dias_descanso_sel = []
+        cr3.caption("Se aplicará la novedad seleccionada en todos los días del rango.")
 
     obs_in = st.text_input("📝 Observación / Nota:", value=obs_def, placeholder="Ej. Cobertura incapacidad, apoyo ruta o descanso compensatorio")
 
-    fechas_aplicar = []
+    fechas_dt = []
     cur = f_desde
     while cur <= f_hasta:
-        if not (excluir_dom and cur.weekday() == 6):
-            fechas_aplicar.append(cur.strftime("%Y-%m-%d"))
+        fechas_dt.append(cur)
         cur += timedelta(days=1)
+    fechas_aplicar = [d.strftime("%Y-%m-%d") for d in fechas_dt]
 
-    st.caption(f"Se aplicará sobre **{len(fechas_aplicar)} día(s)** para **{nom_sel}**.")
+    dias_desc_set = set(dias_descanso_sel)
+    cnt_desc_rango = sum(1 for d in fechas_dt if tipo_nov in ("TURNO", "APOYO") and DIAS_ES[d.weekday()] in dias_desc_set)
+    cnt_turno_rango = len(fechas_dt) - cnt_desc_rango
+
+    if cnt_desc_rango > 0:
+        st.caption(
+            f"Se aplicará sobre **{len(fechas_aplicar)} día(s)** para **{nom_sel}**: "
+            f"**{cnt_turno_rango} día(s) de {tipo_nov}** y **{cnt_desc_rango} día(s) de DESCANSO** ({', '.join(dias_descanso_sel)})."
+        )
+    else:
+        st.caption(f"Se aplicará sobre **{len(fechas_aplicar)} día(s)** para **{nom_sel}**.")
 
     b1, b2 = st.columns([1.4, 1])
     if b1.button("💾 Aplicar Programación", type="primary", use_container_width=True):
@@ -1539,7 +1618,10 @@ def dialogo_editar_celda(cedula_ini: str | None = None, fecha_ini_str: str | Non
                 st.error(f"🔒 No se puede modificar: la fecha `{congeladas[0]}` pertenece a una quincena congelada.")
             else:
                 filas = []
-                for fs in fechas_aplicar:
+                for dt_cur in fechas_dt:
+                    fs = dt_cur.strftime("%Y-%m-%d")
+                    es_dia_desc = (tipo_nov in ("TURNO", "APOYO")) and (DIAS_ES[dt_cur.weekday()] in dias_desc_set)
+                    nov_fila = "DESCANSO" if es_dia_desc else tipo_nov
                     filas.append({
                         "fecha": fs,
                         "cedula": ced_sel,
@@ -1549,16 +1631,17 @@ def dialogo_editar_celda(cedula_ini: str | None = None, fecha_ini_str: str | Non
                         "punto_venta": _limpiar_txt(pv_in) or ciu_pers,
                         "ciudad": _limpiar_txt(ciu_in).upper() or ciu_pers,
                         "bloque": int(bloque_sel),
-                        "hora_prog_inicio": h_ini_sel.strftime("%H:%M:%S") if h_ini_sel else None,
-                        "hora_prog_fin": h_fin_sel.strftime("%H:%M:%S") if h_fin_sel else None,
-                        "tipo_novedad": tipo_nov,
+                        "hora_prog_inicio": None if es_dia_desc else (h_ini_sel.strftime("%H:%M:%S") if h_ini_sel else None),
+                        "hora_prog_fin": None if es_dia_desc else (h_fin_sel.strftime("%H:%M:%S") if h_fin_sel else None),
+                        "tipo_novedad": nov_fila,
                         "jefe_zona_carga": st.session_state.auth["nombre"],
-                        "observacion_malla": _limpiar_txt(obs_in),
+                        "observacion_malla": (_limpiar_txt(obs_in) or "Descanso programado") if es_dia_desc else _limpiar_txt(obs_in),
                     })
                 ok, err = upsert_sb("malla_programacion", filas, on_conflict="fecha,cedula,bloque")
                 if ok:
                     ciu_log = _limpiar_txt(ciu_in).upper() or ciu_pers
                     pv_log = _limpiar_txt(pv_in) or ciu_pers
+                    resumen_desc = f" | Descanso: {', '.join(dias_descanso_sel)} ({cnt_desc_rango}d)" if cnt_desc_rango > 0 else ""
                     log_traza(
                         modulo="Malla de Turnos",
                         accion="PROGRAMAR_MALLA",
@@ -1567,7 +1650,7 @@ def dialogo_editar_celda(cedula_ini: str | None = None, fecha_ini_str: str | Non
                         ciudad=ciu_log,
                         descripcion=(
                             f"Programó {tipo_nov} para {nom_sel} ({ced_sel}) en {len(filas)} día(s) "
-                            f"({fechas_aplicar[0]} a {fechas_aplicar[-1]}) | Sede: {pv_log}"
+                            f"({fechas_aplicar[0]} a {fechas_aplicar[-1]}){resumen_desc} | Sede: {pv_log}"
                         ),
                         detalle_nuevo={
                             "cedula": ced_sel,
@@ -1575,6 +1658,9 @@ def dialogo_editar_celda(cedula_ini: str | None = None, fecha_ini_str: str | Non
                             "tipo_novedad": tipo_nov,
                             "bloque": int(bloque_sel),
                             "fechas": fechas_aplicar,
+                            "dias_descanso": dias_descanso_sel,
+                            "dias_turno_total": cnt_turno_rango,
+                            "dias_descanso_total": cnt_desc_rango,
                             "hora_inicio": h_ini_sel.strftime("%H:%M") if h_ini_sel else None,
                             "hora_fin": h_fin_sel.strftime("%H:%M") if h_fin_sel else None,
                             "empresa_cliente": _limpiar_txt(emp_in) or "Grupo Éxito",
@@ -1585,7 +1671,12 @@ def dialogo_editar_celda(cedula_ini: str | None = None, fecha_ini_str: str | Non
                         },
                     )
                     cargar_todo(False)
-                    st.session_state["flash_msg"] = ("success", f"✅ Programación aplicada ({tipo_nov}) para {nom_sel} en {len(filas)} día(s).")
+                    msg_flash = (
+                        f"✅ Programación aplicada para {nom_sel}: {cnt_turno_rango} día(s) de {tipo_nov} y {cnt_desc_rango} día(s) de DESCANSO."
+                        if cnt_desc_rango > 0
+                        else f"✅ Programación aplicada ({tipo_nov}) para {nom_sel} en {len(filas)} día(s)."
+                    )
+                    st.session_state["flash_msg"] = ("success", msg_flash)
                     st.rerun()
                 else:
                     st.error(f"Error al guardar: {err}")
@@ -2420,7 +2511,7 @@ def render_vista_mensajero():
                 turnos_n = int(mi_malla["tipo_novedad"].isin(["TURNO", "APOYO"]).sum())
                 desc_n = int((mi_malla["tipo_novedad"] == "DESCANSO").sum())
                 hrs_p = sum(
-                    _calcular_horas_prog(r["fecha"], r.get("hora_prog_inicio"), r.get("hora_prog_fin"), r.get("tipo_novedad"))["hrs"]
+                    _calcular_horas_prog(r["fecha"], r.get("hora_prog_inicio"), r.get("hora_prog_fin"), r.get("tipo_novedad"), r.get("observacion_malla", ""))["hrs"]
                     for _, r in mi_malla.iterrows()
                 )
                 km1, km2, km3 = st.columns(3)
@@ -2535,7 +2626,7 @@ def _render_matriz_html(
                     sub_html = f'<span class="pill-sub">{pv_corto}</span>' if pv_corto else ""
                     inner = f'<span class="pill {cls_pill}">{html.escape(etq)}{sub_html}</span>'
                     for rb in registros_celda:
-                        c_h = _calcular_horas_prog(fs, rb.get("hora_prog_inicio"), rb.get("hora_prog_fin"), rb.get("tipo_novedad"))
+                        c_h = _calcular_horas_prog(fs, rb.get("hora_prog_inicio"), rb.get("hora_prog_fin"), rb.get("tipo_novedad"), rb.get("observacion_malla", ""))
                         tot_hrs += c_h["hrs"]
                         tot_ext += c_h["ext"]
                         tot_noc += c_h["noc"]
@@ -2577,8 +2668,25 @@ def _render_matriz_html(
         '</tr></tfoot>'
     )
 
+    nav_html = (
+        '<div class="malla-nav-bar">'
+        '<div class="malla-nav-group">'
+        '<button type="button" class="malla-nav-btn malla-btn-start" title="Ir al inicio de la matriz">⏮ Inicio</button>'
+        '<button type="button" class="malla-nav-btn malla-btn-left" title="Desplazar a la izquierda (Tecla ←)">◀ Izquierda</button>'
+        '<button type="button" class="malla-nav-btn malla-btn-right" title="Desplazar a la derecha (Tecla →)">Derecha ▶</button>'
+        '<button type="button" class="malla-nav-btn malla-btn-end" title="Ir al final de la matriz">Fin ⏭</button>'
+        '</div>'
+        '<span class="malla-nav-hint">⌨️ Usa las flechas <b>← → ↑ ↓</b> del teclado, estos botones o la barra superior para desplazarte</span>'
+        '</div>'
+        '<div class="malla-top-scroll"><div class="malla-top-scroll-inner"></div></div>'
+    )
     cls_box = "malla-scroll-box malla-tall" if alto_expandido else "malla-scroll-box"
-    st.markdown(legend_html + f'<div class="{cls_box}"><table class="malla-tbl">{thead}<tbody>{"".join(rows_html)}</tbody>{tfoot}</table></div>', unsafe_allow_html=True)
+    st.markdown(
+        legend_html
+        + nav_html
+        + f'<div class="{cls_box}" tabindex="0"><table class="malla-tbl">{thead}<tbody>{"".join(rows_html)}</tbody>{tfoot}</table></div>',
+        unsafe_allow_html=True,
+    )
 
 
 def _render_semaforo_cobertura(df_rango: pd.DataFrame, fechas_rango: list[str], min_requerido: int):
@@ -2609,7 +2717,153 @@ def _render_semaforo_cobertura(df_rango: pd.DataFrame, fechas_rango: list[str], 
             f'<td class="st-l2">{html.escape(str(r["ciudad"]))}</td><td class="st-l3">{min_requerido} pers.</td>'
             + "".join(tds) + '</tr>'
         )
-    st.markdown(f'<div class="malla-scroll-box" style="min-height:320px;"><table class="malla-tbl">{thead}<tbody>{"".join(body)}</tbody></table></div>', unsafe_allow_html=True)
+    nav_sem_html = (
+        '<div class="malla-nav-bar">'
+        '<div class="malla-nav-group">'
+        '<button type="button" class="malla-nav-btn malla-btn-start" title="Ir al inicio">⏮ Inicio</button>'
+        '<button type="button" class="malla-nav-btn malla-btn-left" title="Desplazar a la izquierda (Tecla ←)">◀ Izquierda</button>'
+        '<button type="button" class="malla-nav-btn malla-btn-right" title="Desplazar a la derecha (Tecla →)">Derecha ▶</button>'
+        '<button type="button" class="malla-nav-btn malla-btn-end" title="Ir al final">Fin ⏭</button>'
+        '</div>'
+        '<span class="malla-nav-hint">⌨️ Navega con flechas <b>← → ↑ ↓</b> o con la barra superior</span>'
+        '</div>'
+        '<div class="malla-top-scroll"><div class="malla-top-scroll-inner"></div></div>'
+    )
+    st.markdown(
+        nav_sem_html
+        + f'<div class="malla-scroll-box" tabindex="0" style="min-height:320px;"><table class="malla-tbl">{thead}<tbody>{"".join(body)}</tbody></table></div>',
+        unsafe_allow_html=True,
+    )
+
+
+def _inyectar_js_navegacion_matriz():
+    """Habilita navegación fluida con flechas del teclado, botones superiores y barra superior sincronizada."""
+    components.html(
+        """
+        <script>
+        (function() {
+          try {
+            const pWin = window.parent;
+            const pDoc = pWin.document;
+
+            function getActiveBox() {
+              const boxes = pDoc.querySelectorAll('.malla-scroll-box');
+              for (const b of boxes) {
+                const r = b.getBoundingClientRect();
+                if (b.offsetParent !== null && r.width > 0 && r.height > 0) {
+                  return b;
+                }
+              }
+              return boxes.length ? boxes[0] : null;
+            }
+
+            function findTargetBox(el) {
+              if (el) {
+                const bar = el.closest('.malla-nav-bar');
+                if (bar) {
+                  let sib = bar.nextElementSibling;
+                  while (sib) {
+                    if (sib.classList && sib.classList.contains('malla-scroll-box')) return sib;
+                    sib = sib.nextElementSibling;
+                  }
+                }
+              }
+              return getActiveBox();
+            }
+
+            function syncTopScrollbars() {
+              const mirrors = pDoc.querySelectorAll('.malla-top-scroll');
+              mirrors.forEach(function(m) {
+                const box = m.nextElementSibling;
+                if (!box || !box.classList || !box.classList.contains('malla-scroll-box')) return;
+                const inner = m.querySelector('.malla-top-scroll-inner');
+                if (inner) {
+                  inner.style.width = box.scrollWidth + 'px';
+                }
+                if (!m.dataset.boundSync) {
+                  m.dataset.boundSync = '1';
+                  let lockM = false;
+                  let lockB = false;
+                  m.addEventListener('scroll', function() {
+                    if (lockB) return;
+                    lockM = true;
+                    box.scrollLeft = m.scrollLeft;
+                    pWin.requestAnimationFrame(function() { lockM = false; });
+                  });
+                  box.addEventListener('scroll', function() {
+                    if (lockM) return;
+                    lockB = true;
+                    m.scrollLeft = box.scrollLeft;
+                    pWin.requestAnimationFrame(function() { lockB = false; });
+                  });
+                }
+              });
+            }
+
+            if (pWin.__sergemMallaClickHandler) {
+              pDoc.removeEventListener('click', pWin.__sergemMallaClickHandler);
+            }
+            pWin.__sergemMallaClickHandler = function(e) {
+              const btn = e.target.closest('.malla-nav-btn');
+              if (!btn) return;
+              const box = findTargetBox(btn);
+              if (!box) return;
+              if (btn.classList.contains('malla-btn-left')) {
+                box.scrollBy({ left: -320, behavior: 'smooth' });
+              } else if (btn.classList.contains('malla-btn-right')) {
+                box.scrollBy({ left: 320, behavior: 'smooth' });
+              } else if (btn.classList.contains('malla-btn-start')) {
+                box.scrollTo({ left: 0, behavior: 'smooth' });
+              } else if (btn.classList.contains('malla-btn-end')) {
+                box.scrollTo({ left: box.scrollWidth, behavior: 'smooth' });
+              }
+              box.focus({ preventScroll: true });
+            };
+            pDoc.addEventListener('click', pWin.__sergemMallaClickHandler);
+
+            if (pWin.__sergemMallaKeyHandler) {
+              pDoc.removeEventListener('keydown', pWin.__sergemMallaKeyHandler);
+            }
+            pWin.__sergemMallaKeyHandler = function(e) {
+              if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key)) return;
+              if (pDoc.querySelector('[role="dialog"]')) return;
+              const active = pDoc.activeElement;
+              if (active) {
+                const tag = (active.tagName || '').toUpperCase();
+                if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag) || active.isContentEditable) return;
+                const role = active.getAttribute ? (active.getAttribute('role') || '') : '';
+                if (['combobox', 'textbox', 'listbox', 'spinbutton', 'slider'].includes(role)) return;
+                if (active.closest && active.closest('[data-testid="stDataFrame"], [data-baseweb="select"], [data-baseweb="popover"], [data-baseweb="menu"]')) return;
+              }
+              const box = getActiveBox();
+              if (!box) return;
+              if (e.key === 'ArrowRight') {
+                e.preventDefault();
+                box.scrollBy({ left: 240, behavior: 'smooth' });
+              } else if (e.key === 'ArrowLeft') {
+                e.preventDefault();
+                box.scrollBy({ left: -240, behavior: 'smooth' });
+              } else if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                box.scrollBy({ top: 120, behavior: 'smooth' });
+              } else if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                box.scrollBy({ top: -120, behavior: 'smooth' });
+              }
+            };
+            pDoc.addEventListener('keydown', pWin.__sergemMallaKeyHandler);
+
+            syncTopScrollbars();
+            setTimeout(syncTopScrollbars, 250);
+            setTimeout(syncTopScrollbars, 800);
+          } catch (err) {
+            // Respaldo nativo mediante tabindex="0"
+          }
+        })();
+        </script>
+        """,
+        height=0,
+    )
 
 
 def render_tab_malla():
@@ -2845,6 +3099,8 @@ def render_tab_malla():
                 )
             )
             st.dataframe(res_cc, use_container_width=True, hide_index=True)
+
+    _inyectar_js_navegacion_matriz()
 
 
 # ==============================================================================
@@ -3313,44 +3569,192 @@ def render_tab_altas_zona():
         dialogo_nuevo_cliente()
 
     st.divider()
-    col_p_z, col_c_z = st.columns([1.3, 1.0])
+    st.markdown("### 👷 Personal de Mi Regional")
+    st.caption(
+        "Haz doble clic en cualquier celda editable para completar o corregir datos faltantes (nombre, ciudad, vehículo, celular, placa, vinculación o CENCO base) "
+        "y pulsa **💾 Guardar Cambios en Personal**. Para retirar o reactivar personal usa **🔄 Retirar / Reactivar Trabajador**."
+    )
+    df_pz = filtrar_df_por_alcance_usuario(st.session_state.get("df_personal", pd.DataFrame()), col_ciudad="ciudad", col_cenco=None)
+    if not df_pz.empty:
+        fp1, fp2, fp3 = st.columns([1.4, 0.95, 0.95])
+        busq_pz = fp1.text_input("🔎 Buscar trabajador por nombre o cédula:", key="altas_busq_p").strip().lower()
+        est_pz = fp2.selectbox("Estado:", ["Todos", "Activo", "Liquidado / Retirado", "Inactivo"], key="altas_est_p")
+        with fp3:
+            st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+            solo_inc = st.checkbox("⚠️ Solo datos incompletos", value=False, key="altas_solo_inc_p")
 
-    with col_p_z:
-        st.markdown("### 👷 Personal de Mi Regional")
-        df_pz = filtrar_df_por_alcance_usuario(st.session_state.get("df_personal", pd.DataFrame()), col_ciudad="ciudad", col_cenco=None)
-        if not df_pz.empty:
-            fp1, fp2 = st.columns([1.4, 1.0])
-            busq_pz = fp1.text_input("🔎 Buscar trabajador por nombre o cédula:", key="altas_busq_p").strip().lower()
-            est_pz = fp2.selectbox("Estado:", ["Todos", "Activo", "Liquidado / Retirado", "Inactivo"], key="altas_est_p")
-            if est_pz != "Todos":
-                df_pz = df_pz[df_pz["estado"] == est_pz]
-            if busq_pz:
-                df_pz = df_pz[
-                    df_pz["nombre_completo"].astype(str).str.lower().str.contains(busq_pz, na=False)
-                    | df_pz["cedula"].astype(str).str.lower().str.contains(busq_pz, na=False)
-                ]
-            cols_pz = [c for c in ["cedula", "nombre_completo", "ciudad", "vehiculo", "celular", "placa", "cenco_base", "estado"] if c in df_pz.columns]
-            st.caption(f"Mostrando **{len(df_pz)}** colaborador(es) en tu regional.")
-            st.dataframe(df_pz[cols_pz].sort_values(by=["estado", "ciudad", "nombre_completo"]), use_container_width=True, hide_index=True)
-        else:
-            st.info("Aún no hay personal registrado en tu regional.")
+        if est_pz != "Todos":
+            df_pz = df_pz[df_pz["estado"] == est_pz]
+        if busq_pz:
+            df_pz = df_pz[
+                df_pz["nombre_completo"].astype(str).str.lower().str.contains(busq_pz, na=False)
+                | df_pz["cedula"].astype(str).str.lower().str.contains(busq_pz, na=False)
+            ]
 
-    with col_c_z:
-        st.markdown("### 🏢 Clientes y CENCOs de Mi Regional")
-        df_cz = filtrar_df_por_alcance_usuario(st.session_state.get("df_cencos", pd.DataFrame()), col_ciudad="ciudad", col_cenco="cenco")
-        if not df_cz.empty:
-            busq_cz = st.text_input("🔎 Buscar cliente, CENCO o sede:", key="altas_busq_c").strip().lower()
-            if busq_cz:
-                df_cz = df_cz[
-                    df_cz["empresa_cliente"].astype(str).str.lower().str.contains(busq_cz, na=False)
-                    | df_cz["cenco"].astype(str).str.lower().str.contains(busq_cz, na=False)
-                    | df_cz["punto_venta"].astype(str).str.lower().str.contains(busq_cz, na=False)
-                ]
-            cols_cz = [c for c in ["cenco", "empresa_cliente", "punto_venta", "ciudad", "vehiculo", "estado"] if c in df_cz.columns]
-            st.caption(f"Total en tu regional: **{len(df_cz)}** punto(s) / CENCO(s).")
-            st.dataframe(df_cz[cols_cz].sort_values(by=["ciudad", "empresa_cliente", "punto_venta"]), use_container_width=True, hide_index=True)
+        cols_req_check = [c for c in ["nombre_completo", "ciudad", "vehiculo", "celular", "placa", "vinculacion", "cenco_base"] if c in df_pz.columns]
+        if solo_inc and cols_req_check:
+            mask_inc = df_pz[cols_req_check].apply(lambda col: col.apply(lambda v: _limpiar_txt(v) == "")).any(axis=1)
+            df_pz = df_pz[mask_inc]
+
+        cols_pz = [
+            c for c in ["cedula", "nombre_completo", "ciudad", "vehiculo", "celular", "placa", "vinculacion", "cenco_base", "estado"]
+            if c in df_pz.columns
+        ]
+
+        if df_pz.empty:
+            st.info("No se encontraron colaboradores con esos filtros.")
         else:
-            st.info("Aún no hay clientes/CENCOs registrados en tu regional.")
+            df_pz_edit = df_pz[cols_pz].sort_values(by=["estado", "ciudad", "nombre_completo"]).reset_index(drop=True).copy()
+
+            for c_txt in ("cedula", "nombre_completo", "celular", "placa", "cenco_base", "estado"):
+                if c_txt in df_pz_edit.columns:
+                    df_pz_edit[c_txt] = df_pz_edit[c_txt].apply(_limpiar_txt).astype(str)
+
+            ciudades_opts = sorted(
+                set(obtener_ciudades_formulario())
+                | {_limpiar_txt(v).upper() for v in df_pz_edit["ciudad"].tolist() if _limpiar_txt(v)}
+            ) if "ciudad" in df_pz_edit.columns else []
+            if "ciudad" in df_pz_edit.columns:
+                df_pz_edit["ciudad"] = df_pz_edit["ciudad"].apply(lambda v: _limpiar_txt(v).upper() or None)
+
+            veh_opts = list(VEHICULOS_CATALOGO)
+            if "vehiculo" in df_pz_edit.columns:
+                for v_ex in df_pz_edit["vehiculo"].tolist():
+                    v_c = _limpiar_txt(v_ex)
+                    if v_c and v_c not in veh_opts:
+                        veh_opts.append(v_c)
+                df_pz_edit["vehiculo"] = df_pz_edit["vehiculo"].apply(lambda v: _limpiar_txt(v) or None)
+
+            vinc_opts = ["Fijo / Planta", "Prestación de Servicios"]
+            if "vinculacion" in df_pz_edit.columns:
+                for v_ex in df_pz_edit["vinculacion"].tolist():
+                    v_c = _limpiar_txt(v_ex)
+                    if v_c and v_c not in vinc_opts:
+                        vinc_opts.append(v_c)
+                df_pz_edit["vinculacion"] = df_pz_edit["vinculacion"].apply(lambda v: _limpiar_txt(v) or None)
+
+            st.caption(f"Mostrando **{len(df_pz_edit)}** colaborador(es) en tu regional.")
+            ed_ver = st.session_state.get("ed_ver", 0)
+            ed_pz = st.data_editor(
+                df_pz_edit,
+                use_container_width=True,
+                hide_index=True,
+                disabled=[c for c in ("cedula", "estado") if c in cols_pz],
+                column_config={
+                    "cedula": st.column_config.TextColumn("Cédula", disabled=True),
+                    "nombre_completo": st.column_config.TextColumn("Nombre Completo", required=True),
+                    "ciudad": st.column_config.SelectboxColumn("Ciudad", options=ciudades_opts, required=False),
+                    "vehiculo": st.column_config.SelectboxColumn("Vehículo", options=veh_opts, required=False),
+                    "celular": st.column_config.TextColumn("Celular"),
+                    "placa": st.column_config.TextColumn("Placa"),
+                    "vinculacion": st.column_config.SelectboxColumn("Vinculación", options=vinc_opts, required=False),
+                    "cenco_base": st.column_config.TextColumn("CENCO Base"),
+                    "estado": st.column_config.TextColumn("Estado", disabled=True),
+                },
+                key=f"ed_personal_regional_{ed_ver}_{est_pz}_{solo_inc}_{busq_pz}",
+            )
+
+            if st.button("💾 Guardar Cambios en Personal", type="primary", key="btn_guardar_pers_regional"):
+                mapa_orig_pz = {
+                    _limpiar_txt(ro["cedula"]): ro
+                    for _, ro in df_pz_edit.iterrows()
+                }
+                cambios_p = 0
+                errores_p = []
+                eventos_p = []
+                cols_editables = [c for c in ("nombre_completo", "ciudad", "vehiculo", "celular", "placa", "vinculacion", "cenco_base") if c in cols_pz]
+
+                for _, rn in ed_pz.iterrows():
+                    ced_r = _limpiar_txt(rn.get("cedula"))
+                    ro = mapa_orig_pz.get(ced_r)
+                    if not ced_r or ro is None:
+                        continue
+
+                    vals_new = {}
+                    vals_old = {}
+                    for col_e in cols_editables:
+                        v_o_raw = _limpiar_txt(ro.get(col_e))
+                        v_n_raw = _limpiar_txt(rn.get(col_e))
+                        if col_e == "nombre_completo":
+                            v_o = " ".join(v_o_raw.upper().split())
+                            v_n = " ".join(v_n_raw.upper().split())
+                        elif col_e == "ciudad":
+                            v_o = v_o_raw.upper()
+                            v_n = v_n_raw.upper()
+                        elif col_e == "celular":
+                            v_o = "".join(ch for ch in v_o_raw if ch.isdigit())
+                            v_n = "".join(ch for ch in v_n_raw if ch.isdigit())
+                        elif col_e == "placa":
+                            v_o = "".join(ch for ch in v_o_raw.upper() if ch.isalnum())
+                            v_n = "".join(ch for ch in v_n_raw.upper() if ch.isalnum())
+                        elif col_e == "cenco_base":
+                            v_o = v_o_raw.upper()
+                            v_n = v_n_raw.upper()
+                        else:
+                            v_o = v_o_raw
+                            v_n = v_n_raw
+                        vals_old[col_e] = v_o
+                        vals_new[col_e] = v_n
+
+                    if "nombre_completo" in vals_new and not vals_new["nombre_completo"]:
+                        errores_p.append(f"Cédula {ced_r}: el nombre completo no puede quedar vacío.")
+                        continue
+
+                    campos_mod = {k: vals_new[k] for k in cols_editables if vals_new[k] != vals_old[k]}
+                    if not campos_mod:
+                        continue
+
+                    payload_upd = {
+                        k: (v if v != "" else None)
+                        for k, v in campos_mod.items()
+                    }
+                    ok_p, err_p = actualizar_personal_sb(ced_r, payload_upd)
+                    if ok_p:
+                        cambios_p += 1
+                        eventos_p.append({
+                            "modulo": "Personal",
+                            "accion": "ACTUALIZAR_PERSONAL",
+                            "tabla_afectada": "personal",
+                            "registro_id": ced_r,
+                            "ciudad": vals_new.get("ciudad") or vals_old.get("ciudad") or "NACIONAL",
+                            "descripcion": (
+                                f"Actualizó datos de {vals_new.get('nombre_completo') or vals_old.get('nombre_completo')} "
+                                f"({ced_r}) en Personal de Mi Regional | Campos: {', '.join(campos_mod.keys())}"
+                            ),
+                            "detalle_anterior": {k: vals_old[k] for k in campos_mod},
+                            "detalle_nuevo": campos_mod,
+                        })
+                    else:
+                        errores_p.append(f"Cédula {ced_r}: {err_p}")
+
+                if errores_p:
+                    st.error(" | ".join(errores_p))
+                if cambios_p > 0:
+                    log_traza_lote(eventos_p)
+                    cargar_todo(False)
+                    st.session_state["flash_msg"] = ("success", f"✅ Se actualizaron los datos de **{cambios_p}** colaborador(es) en tu regional.")
+                    st.rerun()
+                elif not errores_p:
+                    st.info("No se detectaron cambios nuevos para guardar.")
+    else:
+        st.info("Aún no hay personal registrado en tu regional.")
+
+    st.divider()
+    st.markdown("### 🏢 Clientes y CENCOs de Mi Regional")
+    df_cz = filtrar_df_por_alcance_usuario(st.session_state.get("df_cencos", pd.DataFrame()), col_ciudad="ciudad", col_cenco="cenco")
+    if not df_cz.empty:
+        busq_cz = st.text_input("🔎 Buscar cliente, CENCO o sede:", key="altas_busq_c").strip().lower()
+        if busq_cz:
+            df_cz = df_cz[
+                df_cz["empresa_cliente"].astype(str).str.lower().str.contains(busq_cz, na=False)
+                | df_cz["cenco"].astype(str).str.lower().str.contains(busq_cz, na=False)
+                | df_cz["punto_venta"].astype(str).str.lower().str.contains(busq_cz, na=False)
+            ]
+        cols_cz = [c for c in ["cenco", "empresa_cliente", "punto_venta", "ciudad", "vehiculo", "estado"] if c in df_cz.columns]
+        st.caption(f"Total en tu regional: **{len(df_cz)}** punto(s) / CENCO(s).")
+        st.dataframe(df_cz[cols_cz].sort_values(by=["ciudad", "empresa_cliente", "punto_venta"]), use_container_width=True, hide_index=True)
+    else:
+        st.info("Aún no hay clientes/CENCOs registrados en tu regional.")
 
 
 def render_tab_nomina_estadistica():
