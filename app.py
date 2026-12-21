@@ -80,7 +80,7 @@ ZONAS_JEFE_ZONA = {
         "ARMENIA", "CALARCA", "TEBAIDA", "LA TEBAIDA", "CIRCASIA", "MANIZALES", "PEREIRA",
         "DOSQUEBRADAS", "CHINCHINA", "VILLAMARIA",
         "CALI", "SANTIAGO DE CALI", "PALMIRA", "JAMUNDI", "TULUA", "BUGA", "ZARZAL",
-        "ROLDANILLO", "CARTAGO", "CAICEDONIA", "YUMBO",
+        "ROLDANILLO", "CARTAGO", "CAICEDONIA", "YUMBO", "CERRITO", "EL CERRITO",
         "POPAYAN", "CAUCA",
     },
     "Julieth Hernández": {
@@ -100,12 +100,12 @@ JEFES_ZONA_LISTA = list(ZONAS_JEFE_ZONA.keys())
 
 SUBZONAS_ALIAS = {
     "ejecafetero": {"ARMENIA", "CALARCA", "TEBAIDA", "LA TEBAIDA", "CIRCASIA", "MANIZALES", "PEREIRA", "DOSQUEBRADAS", "CHINCHINA", "VILLAMARIA"},
-    "cali": {"CALI", "SANTIAGO DE CALI", "PALMIRA", "JAMUNDI", "TULUA", "BUGA", "ZARZAL", "ROLDANILLO", "CARTAGO", "CAICEDONIA", "YUMBO", "POPAYAN"},
+    "cali": {"CALI", "SANTIAGO DE CALI", "PALMIRA", "JAMUNDI", "TULUA", "BUGA", "ZARZAL", "ROLDANILLO", "CARTAGO", "CAICEDONIA", "YUMBO", "CERRITO", "EL CERRITO", "POPAYAN"},
 }
 
 CIUDADES_CANONICAS_ZONA = {
     "John Pulido": [
-        "ARMENIA", "BUGA", "CAICEDONIA", "CALARCA", "CARTAGO", "CHINCHINA",
+        "ARMENIA", "BUGA", "CAICEDONIA", "CALARCA", "CARTAGO", "CERRITO", "CHINCHINA",
         "CIRCASIA", "DOSQUEBRADAS", "JAMUNDI", "LA TEBAIDA", "MANIZALES",
         "PALMIRA", "PEREIRA", "POPAYAN", "ROLDANILLO", "SANTIAGO DE CALI",
         "TULUA", "VILLAMARIA", "YUMBO", "ZARZAL",
@@ -368,6 +368,24 @@ def _normalizar_df_cargado(clave: str, df: pd.DataFrame) -> pd.DataFrame:
             df["cedula"] = df["cedula"].apply(_limpiar_txt)
         if "pin" in df.columns:
             df["pin"] = df["pin"].apply(lambda x: _limpiar_txt(x).zfill(4) if _limpiar_txt(x) else "")
+    elif clave == "df_pend_malla":
+        if "id" in df.columns:
+            df["id"] = pd.to_numeric(df["id"], errors="coerce").fillna(0).astype(int)
+        if "turnos_pendientes" in df.columns:
+            df["turnos_pendientes"] = pd.to_numeric(df["turnos_pendientes"], errors="coerce").fillna(0).astype(int)
+        for col_t in (
+            "jefe_zona", "tipo_pendiente", "cedula_excel", "nombre_excel",
+            "ciudad_sugerida", "ciudades_malla", "empresa_cliente_sugerida",
+            "cenco_sugerido", "punto_venta_sugerido", "rango_fechas",
+            "observacion_sistema", "estado", "cedula_resuelta",
+            "nombre_resuelto", "resuelto_por", "observacion_resolucion",
+        ):
+            if col_t in df.columns:
+                df[col_t] = df[col_t].apply(_limpiar_txt)
+        if "ciudad_sugerida" in df.columns:
+            df["ciudad_sugerida"] = df["ciudad_sugerida"].apply(lambda x: _limpiar_txt(x).upper() or "NACIONAL")
+        if "estado" in df.columns:
+            df["estado"] = df["estado"].apply(lambda x: _limpiar_txt(x).upper() or "PENDIENTE")
     return df
 
 
@@ -731,6 +749,17 @@ def actualizar_personal_sb(cedula: str, campos: dict) -> tuple[bool, str]:
         return False, str(exc)
 
 
+def actualizar_cenco_sb(cenco: str, campos: dict) -> tuple[bool, str]:
+    sb = obtener_sb()
+    if sb is None:
+        return False, "Sin conexión a Supabase."
+    try:
+        sb.table("cencos_tarifas").update(campos).eq("cenco", cenco).execute()
+        return True, "OK"
+    except Exception as exc:
+        return False, str(exc)
+
+
 def eliminar_malla_rango_sb(cedula: str, fechas: list[str], bloque: int | None = 1) -> tuple[bool, str]:
     sb = obtener_sb()
     if sb is None:
@@ -762,6 +791,43 @@ def actualizar_registro_sb(id_reg: str, campos: dict) -> tuple[bool, str]:
         return False, "Sin conexión a Supabase."
     try:
         sb.table("registros_diarios").update(campos).eq("id_reg", id_reg).execute()
+        return True, "OK"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def leer_turnos_pendientes_sb(pendiente_id: int) -> tuple[bool, list[dict], str]:
+    sb = obtener_sb()
+    if sb is None:
+        return False, [], "Sin conexión a Supabase."
+    try:
+        all_rows = []
+        offset = 0
+        page_size = 500
+        while True:
+            res = (
+                sb.table("malla_turnos_pendientes")
+                .select("*")
+                .eq("pendiente_id", int(pendiente_id))
+                .range(offset, offset + page_size - 1)
+                .execute()
+            )
+            batch = res.data or []
+            all_rows.extend(batch)
+            if len(batch) < page_size:
+                break
+            offset += page_size
+        return True, all_rows, "OK"
+    except Exception as exc:
+        return False, [], str(exc)
+
+
+def actualizar_pendiente_malla_sb(pendiente_id: int, campos: dict) -> tuple[bool, str]:
+    sb = obtener_sb()
+    if sb is None:
+        return False, "Sin conexión a Supabase."
+    try:
+        sb.table("malla_pendientes_personal").update(campos).eq("id", int(pendiente_id)).execute()
         return True, "OK"
     except Exception as exc:
         return False, str(exc)
@@ -838,6 +904,10 @@ def cargar_todo(mostrar_toast: bool = False):
     ok_cc, df_cc, _ = leer_sb("cortes_cerrados")
     st.session_state["df_cortes"] = df_cc if ok_cc else pd.DataFrame()
     st.session_state["tabla_cortes_ok"] = ok_cc
+
+    ok_pm, df_pm, _ = leer_sb("malla_pendientes_personal")
+    st.session_state["df_pend_malla"] = _normalizar_df_cargado("df_pend_malla", df_pm) if ok_pm else pd.DataFrame()
+    st.session_state["tabla_pend_malla_ok"] = ok_pm
 
     st.session_state.db_conectada = len(errores) == 0
     st.session_state.db_error = " | ".join(errores)
@@ -1527,11 +1597,30 @@ def dialogo_editar_celda(cedula_ini: str | None = None, fecha_ini_str: str | Non
         h_fin_sel = ch2.time_input("Hora Fin:", value=hf_def, key=f"dlg_hf_{preset}_{ced_sel}_{f_base}")
         st.caption("⏱️ Los horarios de 6 horas o más incluyen 1 hora de almuerzo (ej. 7 A 3, 8 A 4, 9 A 5, 10 A 6, 11 A 7, 12 A 8 = **7.0h laboradas**).")
 
+        ver_otras_ciu = st.checkbox(
+            f"🌐 Mostrar también CENCOs de otras ciudades de mi regional (apoyos fuera de {ciu_pers})",
+            value=False,
+            key=f"dlg_ver_otras_ciu_{ced_sel}_{f_base}",
+        )
+        df_c_filtrado = df_c.copy()
+        if not df_c_filtrado.empty and not ver_otras_ciu and ciu_pers and ciu_pers != "NACIONAL":
+            ciu_pers_norm = _normalizar_ciudad(ciu_pers)
+            df_c_filtrado = df_c_filtrado[df_c_filtrado["ciudad"].apply(_normalizar_ciudad) == ciu_pers_norm]
+
         ops_cc = {"(Mantener actual / Escribir manual)": None}
-        if not df_c.empty:
-            for _, rc in df_c.sort_values(by=["ciudad", "punto_venta"]).iterrows():
+        if not df_c_filtrado.empty:
+            for _, rc in df_c_filtrado.sort_values(by=["ciudad", "empresa_cliente", "punto_venta"]).iterrows():
                 ops_cc[f"{rc['cenco']} | {rc['empresa_cliente']} - {rc['punto_venta']} ({rc['ciudad']})"] = rc
-        sel_cc_lbl = st.selectbox("🏢 Seleccionar CENCO del catálogo (opcional):", list(ops_cc.keys()))
+        elif not ver_otras_ciu:
+            st.caption(
+                f"ℹ️ No hay CENCOs registrados aún para **{ciu_pers}**. Puedes crearlos en **➕ 4. Mi Personal y Clientes**, "
+                "escribir los datos abajo manualmente o marcar la casilla superior para ver otras ciudades de tu regional."
+            )
+        sel_cc_lbl = st.selectbox(
+            f"🏢 Seleccionar CENCO de {ciu_pers} (opcional):" if not ver_otras_ciu else "🏢 Seleccionar CENCO de mi regional (opcional):",
+            list(ops_cc.keys()),
+            key=f"dlg_sel_cc_{ced_sel}_{f_base}_{ver_otras_ciu}",
+        )
         rc_sel = ops_cc[sel_cc_lbl]
 
         cp1, cp2, cp3, cp4 = st.columns([1.1, 1.4, 0.7, 0.9])
@@ -1600,25 +1689,68 @@ def dialogo_editar_celda(cedula_ini: str | None = None, fecha_ini_str: str | Non
     cnt_desc_rango = sum(1 for d in fechas_dt if tipo_nov in ("TURNO", "APOYO") and DIAS_ES[d.weekday()] in dias_desc_set)
     cnt_turno_rango = len(fechas_dt) - cnt_desc_rango
 
-    if cnt_desc_rango > 0:
+    # Detectar si en el rango seleccionado el colaborador ya tiene programación en este bloque
+    existentes_map = {}
+    if not df_m.empty and fechas_aplicar:
+        df_m_chk = df_m[
+            (df_m["cedula"].astype(str).str.strip() == ced_sel)
+            & (df_m["bloque"].astype(int) == int(bloque_sel))
+            & (df_m["fecha"].astype(str).str[:10].isin(fechas_aplicar))
+        ].sort_values(by="fecha")
+        for _, rex in df_m_chk.iterrows():
+            fs_ex = str(rex["fecha"])[:10]
+            nov_ex = _limpiar_txt(rex.get("tipo_novedad")).upper()
+            hi_ex = _limpiar_txt(rex.get("hora_prog_inicio"))[:5]
+            hf_ex = _limpiar_txt(rex.get("hora_prog_fin"))[:5]
+            pv_ex = _limpiar_txt(rex.get("punto_venta"))
+            desc_ex = f"{nov_ex} ({hi_ex}-{hf_ex} | {pv_ex})" if (hi_ex and hf_ex) else f"{nov_ex} ({pv_ex})"
+            existentes_map[fs_ex] = desc_ex
+
+    solo_vacios = False
+    if existentes_map:
+        muestra_ex = [f"• **{f_k}**: {v_k}" for f_k, v_k in list(existentes_map.items())[:8]]
+        extra_ex = f"\n• ... y **{len(existentes_map) - 8} día(s) más**." if len(existentes_map) > 8 else ""
+        st.warning(
+            f"⚠️ **{nom_sel}** ya tiene programación asignada en **{len(existentes_map)} de los {len(fechas_aplicar)} día(s)** "
+            f"del rango (Bloque {int(bloque_sel)}):\n\n" + "\n".join(muestra_ex) + extra_ex
+        )
+        modo_conflicto = st.radio(
+            "¿Qué deseas hacer con los días que ya tienen programación?",
+            [
+                "✏️ Sobrescribir los días existentes y actualizar todo el rango",
+                "🛡️ Respetar lo ya programado (aplicar solo en los días vacíos)",
+            ],
+            index=0 if len(fechas_aplicar) == 1 else 1,
+            key=f"dlg_conflicto_{ced_sel}_{f_base}_{len(fechas_aplicar)}_{int(bloque_sel)}",
+        )
+        solo_vacios = modo_conflicto.startswith("🛡️")
+
+    fechas_dt_ef = [d for d in fechas_dt if (not solo_vacios) or (d.strftime("%Y-%m-%d") not in existentes_map)]
+    fechas_ef = [d.strftime("%Y-%m-%d") for d in fechas_dt_ef]
+    cnt_desc_ef = sum(1 for d in fechas_dt_ef if tipo_nov in ("TURNO", "APOYO") and DIAS_ES[d.weekday()] in dias_desc_set)
+    cnt_turno_ef = len(fechas_dt_ef) - cnt_desc_ef
+
+    if not fechas_dt_ef:
+        st.info("ℹ️ Todos los días del rango ya tienen programación y elegiste respetarlos. Cambia a **Sobrescribir** o amplía el rango.")
+    elif cnt_desc_ef > 0:
         st.caption(
-            f"Se aplicará sobre **{len(fechas_aplicar)} día(s)** para **{nom_sel}**: "
-            f"**{cnt_turno_rango} día(s) de {tipo_nov}** y **{cnt_desc_rango} día(s) de DESCANSO** ({', '.join(dias_descanso_sel)})."
+            f"Se aplicará sobre **{len(fechas_ef)} día(s)** para **{nom_sel}**: "
+            f"**{cnt_turno_ef} día(s) de {tipo_nov}** y **{cnt_desc_ef} día(s) de DESCANSO** ({', '.join(dias_descanso_sel)})."
         )
     else:
-        st.caption(f"Se aplicará sobre **{len(fechas_aplicar)} día(s)** para **{nom_sel}**.")
+        st.caption(f"Se aplicará sobre **{len(fechas_ef)} día(s)** para **{nom_sel}**.")
 
     b1, b2 = st.columns([1.4, 1])
     if b1.button("💾 Aplicar Programación", type="primary", use_container_width=True):
-        if not fechas_aplicar:
-            st.warning("No hay días válidos en el rango.")
+        if not fechas_ef:
+            st.warning("No hay días pendientes por actualizar con la opción seleccionada.")
         else:
-            congeladas = [fs for fs in fechas_aplicar if es_fecha_congelada(fs)]
+            congeladas = [fs for fs in fechas_ef if es_fecha_congelada(fs)]
             if congeladas:
                 st.error(f"🔒 No se puede modificar: la fecha `{congeladas[0]}` pertenece a una quincena congelada.")
             else:
                 filas = []
-                for dt_cur in fechas_dt:
+                for dt_cur in fechas_dt_ef:
                     fs = dt_cur.strftime("%Y-%m-%d")
                     es_dia_desc = (tipo_nov in ("TURNO", "APOYO")) and (DIAS_ES[dt_cur.weekday()] in dias_desc_set)
                     nov_fila = "DESCANSO" if es_dia_desc else tipo_nov
@@ -1641,7 +1773,8 @@ def dialogo_editar_celda(cedula_ini: str | None = None, fecha_ini_str: str | Non
                 if ok:
                     ciu_log = _limpiar_txt(ciu_in).upper() or ciu_pers
                     pv_log = _limpiar_txt(pv_in) or ciu_pers
-                    resumen_desc = f" | Descanso: {', '.join(dias_descanso_sel)} ({cnt_desc_rango}d)" if cnt_desc_rango > 0 else ""
+                    resumen_desc = f" | Descanso: {', '.join(dias_descanso_sel)} ({cnt_desc_ef}d)" if cnt_desc_ef > 0 else ""
+                    sobrescritos_ef = {f_k: v_k for f_k, v_k in existentes_map.items() if f_k in set(fechas_ef)}
                     log_traza(
                         modulo="Malla de Turnos",
                         accion="PROGRAMAR_MALLA",
@@ -1650,17 +1783,19 @@ def dialogo_editar_celda(cedula_ini: str | None = None, fecha_ini_str: str | Non
                         ciudad=ciu_log,
                         descripcion=(
                             f"Programó {tipo_nov} para {nom_sel} ({ced_sel}) en {len(filas)} día(s) "
-                            f"({fechas_aplicar[0]} a {fechas_aplicar[-1]}){resumen_desc} | Sede: {pv_log}"
+                            f"({fechas_ef[0]} a {fechas_ef[-1]}){resumen_desc} | Sede: {pv_log}"
                         ),
+                        detalle_anterior=sobrescritos_ef if sobrescritos_ef else None,
                         detalle_nuevo={
                             "cedula": ced_sel,
                             "mensajero": nom_sel,
                             "tipo_novedad": tipo_nov,
                             "bloque": int(bloque_sel),
-                            "fechas": fechas_aplicar,
+                            "fechas": fechas_ef,
                             "dias_descanso": dias_descanso_sel,
-                            "dias_turno_total": cnt_turno_rango,
-                            "dias_descanso_total": cnt_desc_rango,
+                            "dias_turno_total": cnt_turno_ef,
+                            "dias_descanso_total": cnt_desc_ef,
+                            "respeto_existentes": solo_vacios,
                             "hora_inicio": h_ini_sel.strftime("%H:%M") if h_ini_sel else None,
                             "hora_fin": h_fin_sel.strftime("%H:%M") if h_fin_sel else None,
                             "empresa_cliente": _limpiar_txt(emp_in) or "Grupo Éxito",
@@ -1672,8 +1807,8 @@ def dialogo_editar_celda(cedula_ini: str | None = None, fecha_ini_str: str | Non
                     )
                     cargar_todo(False)
                     msg_flash = (
-                        f"✅ Programación aplicada para {nom_sel}: {cnt_turno_rango} día(s) de {tipo_nov} y {cnt_desc_rango} día(s) de DESCANSO."
-                        if cnt_desc_rango > 0
+                        f"✅ Programación aplicada para {nom_sel}: {cnt_turno_ef} día(s) de {tipo_nov} y {cnt_desc_ef} día(s) de DESCANSO."
+                        if cnt_desc_ef > 0
                         else f"✅ Programación aplicada ({tipo_nov}) para {nom_sel} en {len(filas)} día(s)."
                     )
                     st.session_state["flash_msg"] = ("success", msg_flash)
@@ -1742,6 +1877,27 @@ def dialogo_clonar_semana(ciudad_default: str, jefe_default: str = "Todos"):
     idx_c = ciudades.index(ciudad_default) if ciudad_default in ciudades else 0
     ciu_clon = st.selectbox("📍 Filtrar Ciudad a clonar:", ciudades, index=idx_c)
     solo_turnos = st.checkbox("Clonar solo turnos, apoyos y descansos (omitir incapacidades/permisos)", value=True)
+    sobrescribir_dest = st.checkbox(
+        "Sobrescribir días que ya tengan programación en la semana destino",
+        value=False,
+        help="Si se deja desmarcado, la clonación respetará los turnos o novedades que ya estén cargados en la semana destino.",
+    )
+
+    df_m["fecha"] = df_m["fecha"].astype(str).str[:10]
+    fechas_orig_prev = [(f_orig + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(7)]
+    fechas_dest_prev = [(f_dest + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(7)]
+    dest_existentes_keys = set()
+    df_dest_ex = df_m[df_m["fecha"].isin(fechas_dest_prev)]
+    if ciu_clon != "Todas":
+        df_dest_ex = df_dest_ex[df_dest_ex["ciudad"] == ciu_clon]
+    for _, rd_ex in df_dest_ex.iterrows():
+        dest_existentes_keys.add((str(rd_ex["fecha"])[:10], _limpiar_txt(rd_ex["cedula"]), int(_limpiar_float(rd_ex.get("bloque"), 1))))
+
+    if dest_existentes_keys:
+        st.warning(
+            f"⚠️ La semana destino ({fechas_dest_prev[0]} al {fechas_dest_prev[-1]}) ya tiene **{len(dest_existentes_keys)} turno(s)/novedad(es)** registrados. "
+            + ("Se sobrescribirán las coincidencias." if sobrescribir_dest else "Se respetarán y solo se llenarán los días vacíos.")
+        )
 
     st.caption(
         f"Se copiarán los 7 días del **{f_orig.strftime('%Y-%m-%d')} al {(f_orig + timedelta(days=6)).strftime('%Y-%m-%d')}** "
@@ -1749,9 +1905,7 @@ def dialogo_clonar_semana(ciudad_default: str, jefe_default: str = "Todos"):
     )
 
     if st.button("🚀 Ejecutar Clonación de Semana", type="primary", use_container_width=True):
-        df_m["fecha"] = df_m["fecha"].astype(str).str[:10]
-        fechas_orig = [(f_orig + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(7)]
-        sub = df_m[df_m["fecha"].isin(fechas_orig)].copy()
+        sub = df_m[df_m["fecha"].isin(fechas_orig_prev)].copy()
         if ciu_clon != "Todas":
             sub = sub[sub["ciudad"] == ciu_clon]
         if solo_turnos:
@@ -1763,10 +1917,16 @@ def dialogo_clonar_semana(ciudad_default: str, jefe_default: str = "Todos"):
 
         delta_dias = (f_dest - f_orig).days
         filas_new = []
+        omitidos_ex = 0
         for _, r in sub.iterrows():
             dt_o = datetime.strptime(r["fecha"], "%Y-%m-%d").date()
             f_nueva = (dt_o + timedelta(days=delta_dias)).strftime("%Y-%m-%d")
             if es_fecha_congelada(f_nueva):
+                continue
+            ced_k = _limpiar_txt(r["cedula"])
+            blq_k = int(_limpiar_float(r.get("bloque"), 1))
+            if (not sobrescribir_dest) and ((f_nueva, ced_k, blq_k) in dest_existentes_keys):
+                omitidos_ex += 1
                 continue
             filas_new.append({
                 "fecha": f_nueva,
@@ -1785,7 +1945,10 @@ def dialogo_clonar_semana(ciudad_default: str, jefe_default: str = "Todos"):
             })
 
         if not filas_new:
-            st.warning("No hubo filas válidas para clonar (revisa si la quincena destino está congelada).")
+            st.warning(
+                f"No hubo filas nuevas para clonar ({omitidos_ex} coincidencias respetadas en semana destino; "
+                "marca 'Sobrescribir' si deseas reemplazarlas o revisa si la quincena está congelada)."
+            )
             return
 
         ok, err = upsert_sb("malla_programacion", filas_new, on_conflict="fecha,cedula,bloque")
@@ -1808,7 +1971,8 @@ def dialogo_clonar_semana(ciudad_default: str, jefe_default: str = "Todos"):
                 },
             )
             cargar_todo(False)
-            st.session_state["flash_msg"] = ("success", f"✅ Semana clonada: {len(filas_new)} turnos/descansos generados.")
+            extra_om = f" ({omitidos_ex} días ya programados fueron respetados)." if omitidos_ex > 0 else "."
+            st.session_state["flash_msg"] = ("success", f"✅ Semana clonada: {len(filas_new)} turnos/descansos generados{extra_om}")
             st.rerun()
         else:
             st.error(f"Error al clonar: {err}")
@@ -2989,6 +3153,9 @@ def render_tab_malla():
     incluir_auto = mostrar_sin_prog or df_rango.empty
     personas_matriz = _construir_filas_base_matriz(df_rango, df_p, f_jefe, f_ciu, f_busq, incluir_sin_turno=incluir_auto)
 
+    if rol_actual in ("jefe_zona", "admin_sergem"):
+        render_aviso_pendientes_malla(rol_actual, f_jefe)
+
     ba1, ba2, ba3, ba4 = st.columns([1.2, 1.15, 1.15, 1.35])
     if ba1.button("➕ Asignar / Editar Turno", type="primary", use_container_width=True):
         dialogo_editar_celda(fecha_ini_str=f_ini.strftime("%Y-%m-%d"))
@@ -3551,6 +3718,391 @@ def render_tab_digitacion_rapida():
                         st.error(f"Error: {err}")
 
 
+def render_aviso_pendientes_malla(rol_actual: str, f_jefe: str = "Todos"):
+    """Muestra un aviso compacto en la Matriz cuando hay personas pendientes de la malla inicial."""
+    if not st.session_state.get("tabla_pend_malla_ok", False):
+        return
+    df_pm = st.session_state.get("df_pend_malla", pd.DataFrame())
+    if df_pm.empty or "estado" not in df_pm.columns:
+        return
+    df_pm_scope = filtrar_df_por_alcance_usuario(df_pm, col_ciudad="ciudad_sugerida", col_cenco=None)
+    df_pm_scope = df_pm_scope[df_pm_scope["estado"].astype(str).str.upper() == "PENDIENTE"].copy()
+    if rol_actual == "admin_sergem":
+        df_pm_scope = filtrar_df_por_jefe_sel(df_pm_scope, f_jefe, col_ciudad="ciudad_sugerida")
+    if df_pm_scope.empty:
+        return
+
+    n_pers = len(df_pm_scope)
+    n_tur = int(pd.to_numeric(df_pm_scope["turnos_pendientes"], errors="coerce").fillna(0).sum())
+    if rol_actual == "admin_sergem":
+        det_jefe = f" ({f_jefe})" if f_jefe != "Todos" else " (todas las regionales)"
+        ruta_txt = "**👥 6. Personal y Usuarios → Pendientes de Malla Inicial**"
+    else:
+        det_jefe = ""
+        ruta_txt = "**➕ 4. Mi Personal y Clientes → Pendientes de Malla Inicial**"
+    st.warning(
+        f"⚠️ Hay **{n_pers} colaborador(es)** (**{n_tur:,} turnos**){det_jefe} de la malla inicial que no aparecen "
+        f"aquí porque faltan en Personal o su cédula no existe en la base. "
+        f"Completa o confirma sus datos en {ruta_txt} para incorporarlos automáticamente con sus turnos."
+    )
+
+
+def render_bloque_pendientes_malla(contexto_key: str, expanded_default: bool = True):
+    """Bloque reutilizable para completar datos de personal pendiente y cargar sus turnos retenidos."""
+    rol_actual = _limpiar_txt(st.session_state.auth.get("rol")).lower()
+    if not st.session_state.get("tabla_pend_malla_ok", False):
+        if rol_actual == "admin_sergem":
+            with st.expander("📋 Pendientes de Malla Inicial (Sin datos en Personal)", expanded=False):
+                st.info(
+                    "Las tablas `public.malla_pendientes_personal` y `public.malla_turnos_pendientes` aún no existen en Supabase. "
+                    "Ejecuta el script SQL de pendientes y pulsa **🔄 Sincronizar Supabase**."
+                )
+        return
+
+    df_pm_all = filtrar_df_por_alcance_usuario(
+        st.session_state.get("df_pend_malla", pd.DataFrame()),
+        col_ciudad="ciudad_sugerida",
+        col_cenco=None,
+    )
+    if df_pm_all.empty:
+        return
+
+    cnt_pend_total = int((df_pm_all["estado"].astype(str).str.upper() == "PENDIENTE").sum())
+    turnos_pend_total = int(
+        pd.to_numeric(
+            df_pm_all.loc[df_pm_all["estado"].astype(str).str.upper() == "PENDIENTE", "turnos_pendientes"],
+            errors="coerce",
+        ).fillna(0).sum()
+    )
+    if cnt_pend_total > 0:
+        titulo_exp = f"📋 Pendientes de Malla Inicial — {cnt_pend_total} colaborador(es) ({turnos_pend_total:,} turnos por incorporar)"
+    else:
+        titulo_exp = "📋 Pendientes de Malla Inicial — Sin pendientes (ver historial)"
+
+    with st.expander(titulo_exp, expanded=(expanded_default and cnt_pend_total > 0)):
+        st.caption(
+            "Estas personas de la malla inicial no se muestran en la Matriz porque **no tenían cédula en el Excel** "
+            "o **su cédula no existía en Personal**. Selecciona **Activar y cargar** en la columna *Acción*, verifica o "
+            "completa sus datos (si dejas *Vehículo* o *Vinculación* vacíos se guardarán como **Moto** y **Fijo / Planta**), "
+            "y pulsa **💾 Guardar y Cargar Turnos**. Si alguna persona aparece dos veces por ortografía, ponles la misma cédula "
+            "para unificarlas automáticamente."
+        )
+
+        if rol_actual == "admin_sergem":
+            fp1, fp2, fp3 = st.columns([1.0, 1.0, 1.5])
+            est_pm = fp1.selectbox("Estado:", ["PENDIENTE", "RESUELTO", "DESCARTADO", "Todos"], index=0, key=f"pm_est_{contexto_key}")
+            jefes_pm_opts = ["Todos"] + sorted(
+                {j for j in df_pm_all["jefe_zona"].dropna().astype(str).tolist() if j.strip()}
+            )
+            f_jefe_pm = fp2.selectbox("Jefe de Zona:", jefes_pm_opts, index=0, key=f"pm_jefe_{contexto_key}")
+            busq_pm = fp3.text_input("🔎 Buscar por nombre, cédula, ciudad o PDV:", key=f"pm_busq_{contexto_key}").strip().lower()
+        else:
+            fp1, fp3 = st.columns([1.0, 2.2])
+            est_pm = fp1.selectbox("Estado:", ["PENDIENTE", "RESUELTO", "DESCARTADO", "Todos"], index=0, key=f"pm_est_{contexto_key}")
+            f_jefe_pm = "Todos"
+            busq_pm = fp3.text_input("🔎 Buscar por nombre, cédula, ciudad o PDV:", key=f"pm_busq_{contexto_key}").strip().lower()
+
+        df_pm_v = df_pm_all.copy()
+        if est_pm != "Todos":
+            df_pm_v = df_pm_v[df_pm_v["estado"].astype(str).str.upper() == est_pm]
+        if f_jefe_pm != "Todos":
+            df_pm_v = df_pm_v[df_pm_v["jefe_zona"].astype(str) == f_jefe_pm]
+        if busq_pm:
+            mask_pm = (
+                df_pm_v["nombre_excel"].astype(str).str.lower().str.contains(busq_pm, na=False)
+                | df_pm_v["cedula_excel"].astype(str).str.lower().str.contains(busq_pm, na=False)
+                | df_pm_v["ciudades_malla"].astype(str).str.lower().str.contains(busq_pm, na=False)
+                | df_pm_v["punto_venta_sugerido"].astype(str).str.lower().str.contains(busq_pm, na=False)
+            )
+            df_pm_v = df_pm_v[mask_pm]
+
+        if df_pm_v.empty:
+            st.info("No hay registros pendientes que coincidan con esos filtros.")
+            return
+
+        if est_pm != "PENDIENTE":
+            cols_hist = [
+                c for c in [
+                    "id", "jefe_zona", "tipo_pendiente", "estado", "cedula_excel", "nombre_excel",
+                    "cedula_resuelta", "nombre_resuelto", "ciudades_malla", "turnos_pendientes",
+                    "resuelto_por", "resuelto_en", "observacion_resolucion",
+                ]
+                if c in df_pm_v.columns
+            ]
+            st.dataframe(df_pm_v[cols_hist].sort_values(by=["estado", "jefe_zona", "nombre_excel"]), use_container_width=True, hide_index=True)
+            return
+
+        # Vista editable para registros PENDIENTE
+        df_pm_src = df_pm_v.sort_values(by=["tipo_pendiente", "jefe_zona", "nombre_excel"]).reset_index(drop=True).copy()
+        mapa_tipo_lbl = {
+            "SIN_CEDULA_EN_PERSONAL": "Sin cédula en Excel",
+            "CEDULA_NO_EN_PERSONAL": "Cédula no en Personal",
+        }
+        df_pm_edit = pd.DataFrame({
+            "id": df_pm_src["id"].astype(int),
+            "accion": "Pendiente",
+            "origen": df_pm_src["tipo_pendiente"].map(lambda v: mapa_tipo_lbl.get(v, v)),
+            "cedula_definitiva": df_pm_src["cedula_excel"].apply(_limpiar_txt),
+            "nombre_definitivo": df_pm_src["nombre_excel"].apply(_limpiar_txt),
+            "ciudad": df_pm_src["ciudad_sugerida"].apply(lambda v: _limpiar_txt(v).upper() or "NACIONAL"),
+            "vehiculo": None,
+            "celular": "",
+            "placa": "",
+            "vinculacion": None,
+            "cenco_base": df_pm_src["cenco_sugerido"].apply(_limpiar_txt),
+            "turnos": df_pm_src["turnos_pendientes"].astype(int),
+            "ciudades_malla": df_pm_src["ciudades_malla"].apply(_limpiar_txt),
+            "punto_venta": df_pm_src["punto_venta_sugerido"].apply(_limpiar_txt),
+            "rango_fechas": df_pm_src["rango_fechas"].apply(_limpiar_txt),
+            "nota": df_pm_src["observacion_sistema"].apply(_limpiar_txt),
+        })
+
+        ciudades_opts_pm = sorted(
+            set(obtener_ciudades_formulario())
+            | {_limpiar_txt(v).upper() for v in df_pm_edit["ciudad"].tolist() if _limpiar_txt(v)}
+        )
+        t_vis = int(df_pm_edit["turnos"].sum())
+        st.caption(f"Mostrando **{len(df_pm_edit)}** colaborador(es) pendiente(s) (**{t_vis:,}** turnos retenidos).")
+
+        ed_ver = st.session_state.get("ed_ver", 0)
+        ed_pm = st.data_editor(
+            df_pm_edit,
+            use_container_width=True,
+            hide_index=True,
+            disabled=["id", "origen", "turnos", "ciudades_malla", "punto_venta", "rango_fechas", "nota"],
+            column_config={
+                "id": st.column_config.NumberColumn("#", disabled=True, width="small"),
+                "accion": st.column_config.SelectboxColumn(
+                    "Acción",
+                    options=["Pendiente", "Activar y cargar", "No aplica / Retirado"],
+                    required=True,
+                    width="medium",
+                ),
+                "origen": st.column_config.TextColumn("Motivo", disabled=True, width="medium"),
+                "cedula_definitiva": st.column_config.TextColumn("Cédula *", width="medium"),
+                "nombre_definitivo": st.column_config.TextColumn("Nombre Completo *", width="large"),
+                "ciudad": st.column_config.SelectboxColumn("Ciudad", options=ciudades_opts_pm, required=False, width="medium"),
+                "vehiculo": st.column_config.SelectboxColumn("Vehículo", options=list(VEHICULOS_CATALOGO), required=False, width="small"),
+                "celular": st.column_config.TextColumn("Celular", width="small"),
+                "placa": st.column_config.TextColumn("Placa", width="small"),
+                "vinculacion": st.column_config.SelectboxColumn(
+                    "Vinculación",
+                    options=["Fijo / Planta", "Prestación de Servicios"],
+                    required=False,
+                    width="medium",
+                ),
+                "cenco_base": st.column_config.TextColumn("CENCO Base", width="small"),
+                "turnos": st.column_config.NumberColumn("Turnos", disabled=True, width="small"),
+                "ciudades_malla": st.column_config.TextColumn("Ciudades Malla", disabled=True, width="medium"),
+                "punto_venta": st.column_config.TextColumn("PDV Sugerido", disabled=True, width="medium"),
+                "rango_fechas": st.column_config.TextColumn("Fechas", disabled=True, width="medium"),
+                "nota": st.column_config.TextColumn("Nota", disabled=True, width="large"),
+            },
+            key=f"ed_pend_malla_{contexto_key}_{ed_ver}_{est_pm}_{f_jefe_pm}_{busq_pm}",
+        )
+
+        if st.button("💾 Guardar y Cargar Turnos de Pendientes", type="primary", key=f"btn_guardar_pm_{contexto_key}"):
+            df_p_cur = st.session_state.get("df_personal", pd.DataFrame())
+            personal_map = {}
+            if not df_p_cur.empty:
+                for _, rp in df_p_cur.iterrows():
+                    ck = _limpiar_txt(rp.get("cedula"))
+                    if ck:
+                        personal_map[ck] = dict(rp)
+
+            src_map = {int(rs["id"]): rs for _, rs in df_pm_src.iterrows()}
+            actor_nom = _limpiar_txt(st.session_state.auth.get("nombre")) or "Sistema"
+            ahora_iso = ahora_co().isoformat()
+
+            cnt_resueltos = 0
+            cnt_creados = 0
+            cnt_descartados = 0
+            cnt_turnos_ok = 0
+            errores_pm = []
+            eventos_pm = []
+
+            for _, rn in ed_pm.iterrows():
+                acc = _limpiar_txt(rn.get("accion"))
+                if acc not in ("Activar y cargar", "No aplica / Retirado"):
+                    continue
+
+                pid = int(rn["id"])
+                r_orig = src_map.get(pid)
+                if r_orig is None:
+                    continue
+
+                nom_raw_orig = _limpiar_txt(r_orig.get("nombre_excel"))
+                ciu_orig = _limpiar_txt(r_orig.get("ciudad_sugerida")).upper() or "NACIONAL"
+
+                if acc == "No aplica / Retirado":
+                    ok_d, err_d = actualizar_pendiente_malla_sb(pid, {
+                        "estado": "DESCARTADO",
+                        "resuelto_por": actor_nom,
+                        "resuelto_en": ahora_iso,
+                        "observacion_resolucion": "Marcado como No aplica / Retirado desde la app.",
+                    })
+                    if ok_d:
+                        cnt_descartados += 1
+                        eventos_pm.append({
+                            "modulo": "Personal",
+                            "accion": "DESCARTAR_PENDIENTE_MALLA",
+                            "tabla_afectada": "malla_pendientes_personal",
+                            "registro_id": str(pid),
+                            "ciudad": ciu_orig,
+                            "descripcion": f"Descartó pendiente de malla #{pid} ({nom_raw_orig} — {ciu_orig}) como No aplica / Retirado",
+                            "detalle_anterior": {"nombre_excel": nom_raw_orig, "cedula_excel": _limpiar_txt(r_orig.get("cedula_excel"))},
+                            "detalle_nuevo": {"estado": "DESCARTADO"},
+                        })
+                    else:
+                        errores_pm.append(f"#{pid} ({nom_raw_orig}): {err_d}")
+                    continue
+
+                ced_ok = "".join(ch for ch in _limpiar_txt(rn.get("cedula_definitiva")) if ch.isdigit())
+                nom_ok = " ".join(_limpiar_txt(rn.get("nombre_definitivo")).upper().split())
+                ciu_ok = _limpiar_txt(rn.get("ciudad")).upper() or ciu_orig
+                veh_ok = _limpiar_txt(rn.get("vehiculo")) or "Moto"
+                cel_ok = "".join(ch for ch in _limpiar_txt(rn.get("celular")) if ch.isdigit())
+                pla_ok = "".join(ch for ch in _limpiar_txt(rn.get("placa")).upper() if ch.isalnum())
+                vinc_ok = _limpiar_txt(rn.get("vinculacion")) or "Fijo / Planta"
+                cc_ok = _limpiar_txt(rn.get("cenco_base")).upper()
+
+                if not ced_ok or len(ced_ok) < 5 or not nom_ok:
+                    errores_pm.append(f"#{pid} ({nom_raw_orig}): debes ingresar una Cédula numérica (mín. 5 dígitos) y un Nombre Completo válido.")
+                    continue
+
+                creado_nuevo = False
+                if ced_ok not in personal_map:
+                    pin_ok = ced_ok[-4:].zfill(4)
+                    fila_p = {
+                        "cedula": ced_ok,
+                        "pin": pin_ok,
+                        "nombre_completo": nom_ok,
+                        "celular": cel_ok or None,
+                        "placa": pla_ok or None,
+                        "vehiculo": veh_ok,
+                        "vinculacion": vinc_ok,
+                        "ciudad": ciu_ok,
+                        "cenco_base": cc_ok or None,
+                        "estado": "Activo",
+                        "fecha_ingreso": hoy_co().strftime("%Y-%m-%d"),
+                    }
+                    ok_p, err_p = insertar_sb("personal", fila_p)
+                    if not ok_p:
+                        errores_pm.append(f"#{pid} ({nom_ok} / {ced_ok}): error creando en personal → {err_p}")
+                        continue
+                    personal_map[ced_ok] = dict(fila_p)
+                    creado_nuevo = True
+                    cnt_creados += 1
+                    nom_malla = nom_ok
+                    eventos_pm.append({
+                        "modulo": "Personal",
+                        "accion": "CREAR_PERSONAL",
+                        "tabla_afectada": "personal",
+                        "registro_id": ced_ok,
+                        "ciudad": ciu_ok,
+                        "descripcion": f"Creó colaborador {nom_ok} ({ced_ok}) desde Pendientes de Malla Inicial | Vehículo: {veh_ok} | CENCO: {cc_ok or 'Supernumerario'}",
+                        "detalle_nuevo": {k: v for k, v in fila_p.items() if k != "pin"},
+                    })
+                else:
+                    reg_ex = personal_map[ced_ok]
+                    nom_malla = _limpiar_txt(reg_ex.get("nombre_completo")) or nom_ok
+                    campos_comp = {}
+                    if cel_ok and not _limpiar_txt(reg_ex.get("celular")):
+                        campos_comp["celular"] = cel_ok
+                    if pla_ok and not _limpiar_txt(reg_ex.get("placa")):
+                        campos_comp["placa"] = pla_ok
+                    if cc_ok and not _limpiar_txt(reg_ex.get("cenco_base")):
+                        campos_comp["cenco_base"] = cc_ok
+                    if campos_comp:
+                        ok_u, _ = actualizar_personal_sb(ced_ok, campos_comp)
+                        if ok_u:
+                            reg_ex.update(campos_comp)
+
+                ok_t, turnos_rows, err_t = leer_turnos_pendientes_sb(pid)
+                if not ok_t:
+                    errores_pm.append(f"#{pid} ({nom_malla}): error leyendo turnos pendientes → {err_t}")
+                    continue
+
+                if turnos_rows:
+                    filas_malla = []
+                    for tr in turnos_rows:
+                        ciu_tr = _limpiar_txt(tr.get("ciudad")).upper() or ciu_ok
+                        filas_malla.append({
+                            "fecha": str(tr.get("fecha"))[:10],
+                            "cedula": ced_ok,
+                            "mensajero": nom_malla,
+                            "empresa_cliente": _limpiar_txt(tr.get("empresa_cliente")) or "Grupo Éxito",
+                            "cenco": _limpiar_txt(tr.get("cenco")) or cc_ok,
+                            "punto_venta": _limpiar_txt(tr.get("punto_venta")) or ciu_tr,
+                            "ciudad": ciu_tr,
+                            "bloque": int(tr.get("bloque") or 1),
+                            "hora_prog_inicio": _limpiar_time_sql(tr.get("hora_prog_inicio")) if tr.get("hora_prog_inicio") else None,
+                            "hora_prog_fin": _limpiar_time_sql(tr.get("hora_prog_fin")) if tr.get("hora_prog_fin") else None,
+                            "tipo_novedad": _limpiar_txt(tr.get("tipo_novedad")).upper() or "TURNO",
+                            "jefe_zona_carga": _limpiar_txt(tr.get("jefe_zona_carga")) or actor_nom,
+                            "observacion_malla": _limpiar_txt(tr.get("observacion_malla")),
+                        })
+                    ok_m, err_m = upsert_sb("malla_programacion", filas_malla, on_conflict="fecha,cedula,bloque")
+                    if not ok_m:
+                        errores_pm.append(f"#{pid} ({nom_malla} / {ced_ok}): error cargando turnos en malla → {err_m}")
+                        continue
+                    n_tur_carg = len(filas_malla)
+                else:
+                    n_tur_carg = 0
+
+                obs_res = (
+                    f"{'Creado en personal' if creado_nuevo else 'Vinculado a personal existente'} + {n_tur_carg} turno(s) cargado(s)."
+                )
+                ok_r, err_r = actualizar_pendiente_malla_sb(pid, {
+                    "estado": "RESUELTO",
+                    "cedula_resuelta": ced_ok,
+                    "nombre_resuelto": nom_malla,
+                    "resuelto_por": actor_nom,
+                    "resuelto_en": ahora_iso,
+                    "observacion_resolucion": obs_res,
+                })
+                if ok_r:
+                    cnt_resueltos += 1
+                    cnt_turnos_ok += n_tur_carg
+                    eventos_pm.append({
+                        "modulo": "Malla de Turnos",
+                        "accion": "RESOLVER_PENDIENTE_MALLA",
+                        "tabla_afectada": "malla_pendientes_personal",
+                        "registro_id": str(pid),
+                        "ciudad": ciu_ok,
+                        "descripcion": f"Resolvió pendiente #{pid} → {nom_malla} ({ced_ok}) | {obs_res}",
+                        "detalle_anterior": {
+                            "nombre_excel": nom_raw_orig,
+                            "cedula_excel": _limpiar_txt(r_orig.get("cedula_excel")),
+                        },
+                        "detalle_nuevo": {
+                            "cedula_resuelta": ced_ok,
+                            "nombre_resuelto": nom_malla,
+                            "turnos_cargados": n_tur_carg,
+                            "creado_en_personal": creado_nuevo,
+                        },
+                    })
+                else:
+                    errores_pm.append(f"#{pid} ({nom_malla}): turnos cargados pero falló marcar como RESUELTO → {err_r}")
+
+            if errores_pm:
+                st.error(" | ".join(errores_pm))
+            if cnt_resueltos > 0 or cnt_descartados > 0:
+                log_traza_lote(eventos_pm)
+                cargar_todo(False)
+                partes_msg = []
+                if cnt_resueltos > 0:
+                    partes_msg.append(
+                        f"**{cnt_resueltos}** pendiente(s) resuelto(s) (**{cnt_creados}** nuevo(s) en Personal y **{cnt_turnos_ok:,}** turnos cargados en la Matriz)"
+                    )
+                if cnt_descartados > 0:
+                    partes_msg.append(f"**{cnt_descartados}** marcado(s) como No aplica / Retirado")
+                st.session_state["flash_msg"] = ("success", "✅ " + " | ".join(partes_msg) + ".")
+                st.rerun()
+            elif not errores_pm:
+                st.info("No marcaste ninguna fila para procesar. Cambia la columna *Acción* a **Activar y cargar** o **No aplica / Retirado**.")
+
+
 def render_tab_altas_zona():
     """Módulo operativo simple para que los Jefes de Zona gestionen ingresos, retiros, reingresos y clientes de su regional."""
     mostrar_flash()
@@ -3569,6 +4121,7 @@ def render_tab_altas_zona():
         dialogo_nuevo_cliente()
 
     st.divider()
+    render_bloque_pendientes_malla(contexto_key="zona", expanded_default=True)
     st.markdown("### 👷 Personal de Mi Regional")
     st.caption(
         "Haz doble clic en cualquier celda editable para completar o corregir datos faltantes (nombre, ciudad, vehículo, celular, placa, vinculación o CENCO base) "
@@ -3741,18 +4294,133 @@ def render_tab_altas_zona():
 
     st.divider()
     st.markdown("### 🏢 Clientes y CENCOs de Mi Regional")
+    st.caption(
+        "Haz doble clic en cualquier celda editable para actualizar Cliente, Punto de Venta, Ciudad, Vehículo o Estado "
+        "y pulsa **💾 Guardar Cambios en Clientes / CENCOs**. Para agregar un CENCO nuevo usa **🏢 Registrar Nuevo Cliente / CENCO**."
+    )
     df_cz = filtrar_df_por_alcance_usuario(st.session_state.get("df_cencos", pd.DataFrame()), col_ciudad="ciudad", col_cenco="cenco")
     if not df_cz.empty:
-        busq_cz = st.text_input("🔎 Buscar cliente, CENCO o sede:", key="altas_busq_c").strip().lower()
+        fc1, fc2 = st.columns([1.6, 1.0])
+        busq_cz = fc1.text_input("🔎 Buscar cliente, CENCO, ciudad o sede:", key="altas_busq_c").strip().lower()
+        est_cz = fc2.selectbox("Estado:", ["Todos", "Activo", "Inactivo"], key="altas_est_c")
+        if est_cz != "Todos":
+            df_cz = df_cz[df_cz["estado"] == est_cz]
         if busq_cz:
             df_cz = df_cz[
                 df_cz["empresa_cliente"].astype(str).str.lower().str.contains(busq_cz, na=False)
                 | df_cz["cenco"].astype(str).str.lower().str.contains(busq_cz, na=False)
                 | df_cz["punto_venta"].astype(str).str.lower().str.contains(busq_cz, na=False)
+                | df_cz["ciudad"].astype(str).str.lower().str.contains(busq_cz, na=False)
             ]
         cols_cz = [c for c in ["cenco", "empresa_cliente", "punto_venta", "ciudad", "vehiculo", "estado"] if c in df_cz.columns]
-        st.caption(f"Total en tu regional: **{len(df_cz)}** punto(s) / CENCO(s).")
-        st.dataframe(df_cz[cols_cz].sort_values(by=["ciudad", "empresa_cliente", "punto_venta"]), use_container_width=True, hide_index=True)
+        if df_cz.empty:
+            st.info("No se encontraron clientes/CENCOs con esos filtros.")
+        else:
+            df_cz_edit = df_cz[cols_cz].sort_values(by=["ciudad", "empresa_cliente", "punto_venta"]).reset_index(drop=True).copy()
+            for col_t in ("cenco", "empresa_cliente", "punto_venta"):
+                if col_t in df_cz_edit.columns:
+                    df_cz_edit[col_t] = df_cz_edit[col_t].apply(_limpiar_txt).astype(str)
+
+            ciu_cz_opts = sorted(
+                set(obtener_ciudades_formulario())
+                | {_limpiar_txt(v).upper() for v in df_cz_edit["ciudad"].tolist() if _limpiar_txt(v)}
+            ) if "ciudad" in df_cz_edit.columns else []
+            if "ciudad" in df_cz_edit.columns:
+                df_cz_edit["ciudad"] = df_cz_edit["ciudad"].apply(lambda v: _limpiar_txt(v).upper() or None)
+
+            veh_cz_opts = list(VEHICULOS_CATALOGO)
+            if "vehiculo" in df_cz_edit.columns:
+                for v_ex in df_cz_edit["vehiculo"].tolist():
+                    v_c = _limpiar_txt(v_ex)
+                    if v_c and v_c not in veh_cz_opts:
+                        veh_cz_opts.append(v_c)
+                df_cz_edit["vehiculo"] = df_cz_edit["vehiculo"].apply(lambda v: _limpiar_txt(v) or None)
+
+            if "estado" in df_cz_edit.columns:
+                df_cz_edit["estado"] = df_cz_edit["estado"].apply(lambda v: _limpiar_txt(v) or "Activo")
+
+            st.caption(f"Mostrando **{len(df_cz_edit)}** punto(s) / CENCO(s) en tu regional.")
+            ed_ver_c = st.session_state.get("ed_ver", 0)
+            ed_cz = st.data_editor(
+                df_cz_edit,
+                use_container_width=True,
+                hide_index=True,
+                disabled=["cenco"] if "cenco" in cols_cz else [],
+                column_config={
+                    "cenco": st.column_config.TextColumn("CENCO", disabled=True),
+                    "empresa_cliente": st.column_config.TextColumn("Cliente / Empresa", required=True),
+                    "punto_venta": st.column_config.TextColumn("Punto de Venta / Sede", required=True),
+                    "ciudad": st.column_config.SelectboxColumn("Ciudad", options=ciu_cz_opts, required=True),
+                    "vehiculo": st.column_config.SelectboxColumn("Vehículo", options=veh_cz_opts, required=False),
+                    "estado": st.column_config.SelectboxColumn("Estado", options=["Activo", "Inactivo"], required=True),
+                },
+                key=f"ed_cencos_regional_{ed_ver_c}_{est_cz}_{busq_cz}",
+            )
+
+            if st.button("💾 Guardar Cambios en Clientes / CENCOs", type="primary", key="btn_guardar_cencos_regional"):
+                mapa_orig_cz = {_limpiar_txt(ro["cenco"]): ro for _, ro in df_cz_edit.iterrows()}
+                cambios_cz = 0
+                errores_cz = []
+                eventos_cz = []
+                cols_ed_cz = [c for c in ("empresa_cliente", "punto_venta", "ciudad", "vehiculo", "estado") if c in cols_cz]
+
+                for _, rn in ed_cz.iterrows():
+                    cc_r = _limpiar_txt(rn.get("cenco"))
+                    ro = mapa_orig_cz.get(cc_r)
+                    if not cc_r or ro is None:
+                        continue
+
+                    vals_o = {}
+                    vals_n = {}
+                    for col_e in cols_ed_cz:
+                        vo_r = _limpiar_txt(ro.get(col_e))
+                        vn_r = _limpiar_txt(rn.get(col_e))
+                        if col_e in ("punto_venta", "ciudad"):
+                            vals_o[col_e] = " ".join(vo_r.upper().split())
+                            vals_n[col_e] = " ".join(vn_r.upper().split())
+                        elif col_e == "empresa_cliente":
+                            vals_o[col_e] = " ".join(vo_r.split())
+                            vals_n[col_e] = " ".join(vn_r.split())
+                        else:
+                            vals_o[col_e] = vo_r
+                            vals_n[col_e] = vn_r
+
+                    if not vals_n.get("empresa_cliente") or not vals_n.get("punto_venta"):
+                        errores_cz.append(f"CENCO {cc_r}: Cliente y Punto de Venta son obligatorios.")
+                        continue
+
+                    campos_mod = {k: vals_n[k] for k in cols_ed_cz if vals_n[k] != vals_o[k]}
+                    if not campos_mod:
+                        continue
+
+                    ok_c, err_c = actualizar_cenco_sb(cc_r, campos_mod)
+                    if ok_c:
+                        cambios_cz += 1
+                        eventos_cz.append({
+                            "modulo": "Clientes y Tarifas",
+                            "accion": "ACTUALIZAR_CENCO",
+                            "tabla_afectada": "cencos_tarifas",
+                            "registro_id": cc_r,
+                            "ciudad": vals_n.get("ciudad") or vals_o.get("ciudad") or "NACIONAL",
+                            "descripcion": (
+                                f"Actualizó CENCO {cc_r} ({vals_n.get('empresa_cliente')} - {vals_n.get('punto_venta')}) "
+                                f"desde Mi Regional | Campos: {', '.join(campos_mod.keys())}"
+                            ),
+                            "detalle_anterior": {k: vals_o[k] for k in campos_mod},
+                            "detalle_nuevo": campos_mod,
+                        })
+                    else:
+                        errores_cz.append(f"CENCO {cc_r}: {err_c}")
+
+                if errores_cz:
+                    st.error(" | ".join(errores_cz))
+                if cambios_cz > 0:
+                    log_traza_lote(eventos_cz)
+                    cargar_todo(False)
+                    st.session_state["flash_msg"] = ("success", f"✅ Se actualizaron **{cambios_cz}** cliente(s) / CENCO(s) en tu regional.")
+                    st.rerun()
+                elif not errores_cz:
+                    st.info("No se detectaron cambios nuevos en Clientes / CENCOs.")
     else:
         st.info("Aún no hay clientes/CENCOs registrados en tu regional.")
 
@@ -3974,6 +4642,7 @@ def render_tab_personal_y_usuarios():
                     else:
                         st.error(f"Error: {err}")
 
+    render_bloque_pendientes_malla(contexto_key="admin", expanded_default=False)
     st.markdown("### 👷 Base Maestra de Personal (`personal`)")
     df_p_all = st.session_state.get("df_personal", pd.DataFrame()).copy()
     if not df_p_all.empty:
