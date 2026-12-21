@@ -713,6 +713,8 @@ def _normalizar_df_cargado(clave: str, df: pd.DataFrame) -> pd.DataFrame:
             df["pin"] = df["pin"].apply(lambda x: _limpiar_txt(x).zfill(4) if _limpiar_txt(x) else "")
         if "jefe_zona" in df.columns:
             df["jefe_zona"] = df["jefe_zona"].apply(_limpiar_txt)
+        if "dia_descanso" in df.columns:
+            df["dia_descanso"] = df["dia_descanso"].apply(_limpiar_txt)
         for col_fp in ("fecha_ingreso", "fecha_corte", "fecha_retiro"):
             if col_fp in df.columns:
                 df[col_fp] = df[col_fp].apply(_a_fecha_str_segura)
@@ -1293,6 +1295,7 @@ def cargar_todo(mostrar_toast: bool = False):
     st.session_state["tabla_zonas_ok"] = ok_zc
     df_p_loaded = st.session_state.get("df_personal", pd.DataFrame())
     st.session_state["col_jefe_pers_ok"] = ("jefe_zona" in df_p_loaded.columns) if not df_p_loaded.empty else False
+    st.session_state["col_descanso_pers_ok"] = ("dia_descanso" in df_p_loaded.columns) if not df_p_loaded.empty else False
 
     st.session_state.db_conectada = len(errores) == 0
     st.session_state.db_error = " | ".join(errores)
@@ -2084,14 +2087,18 @@ def dialogo_editar_celda(cedula_ini: str | None = None, fecha_ini_str: str | Non
     f_hasta = cr2.date_input("Aplicar HASTA:", min_value=f_desde, key=key_fh)
 
     if tipo_nov in ("TURNO", "APOYO"):
+        desc_pact_raw = _limpiar_txt(r_pers.get("dia_descanso"))
+        desc_pact_def = [d for d in [x.strip() for x in desc_pact_raw.split(",")] if d in DIAS_ES] if desc_pact_raw else []
         dias_descanso_sel = cr3.multiselect(
             "🛌 Día(s) de descanso en el rango:",
             options=DIAS_ES,
-            default=[],
+            default=desc_pact_def,
             placeholder="Ninguno (programar todos los días)",
-            help="Selecciona el día o los días en que descansa esta persona (ej. Lunes, Martes, Domingo...). Se marcarán automáticamente como DESCANSO.",
+            help="Se precarga el día de descanso pactado (si está definido), pero puedes cambiarlo o quitarlo libremente según la operación.",
             key=f"dlg_desc_{ced_sel}_{f_base}",
         )
+        if desc_pact_def:
+            cr3.caption(f"ℹ️ Descanso pactado precargado: **{', '.join(desc_pact_def)}** (editable).")
     else:
         dias_descanso_sel = []
         cr3.caption("Se aplicará la novedad seleccionada en todos los días del rango.")
@@ -2531,9 +2538,16 @@ def dialogo_nuevo_trabajador():
 
         rol_nt = _limpiar_txt(st.session_state.auth.get("rol")).lower()
         jef_nt = "(Según ciudad)"
+        c_desc, c_pin = st.columns([1.0, 1.35])
+        desc_nt = c_desc.selectbox(
+            "🛌 Día de descanso pactado:",
+            options=["Sin definir / Rotativo"] + DIAS_ES,
+            index=0,
+            help="Día habitual de descanso acordado al ingreso. Al programar en la Matriz se precargará automáticamente, pero podrá cambiarse si la operación lo requiere.",
+        )
+        pin_in = c_pin.text_input("PIN de acceso (opcional — últimos 4 dígitos de la cédula si se deja vacío):", max_chars=6)
         if rol_nt == "admin_sergem" and st.session_state.get("col_jefe_pers_ok", False):
             jef_nt = st.selectbox("👔 Jefe de Zona (opcional — si eliges 'Según ciudad' se asigna automático):", ["(Según ciudad)"] + obtener_lista_jefes_zona())
-        pin_in = st.text_input("PIN de acceso (opcional — si lo dejas vacío serán los últimos 4 dígitos de la cédula):", max_chars=6)
 
         if st.form_submit_button("💾 Guardar Nuevo Trabajador", type="primary", use_container_width=True):
             ced_ok = "".join(ch for ch in _limpiar_txt(ced_in) if ch.isdigit())
@@ -2571,6 +2585,8 @@ def dialogo_nuevo_trabajador():
                     "estado": "Activo",
                     "fecha_ingreso": hoy_co().strftime("%Y-%m-%d"),
                 }
+                if st.session_state.get("col_descanso_pers_ok", False) and desc_nt != "Sin definir / Rotativo":
+                    fila_p["dia_descanso"] = desc_nt
                 if rol_nt == "admin_sergem" and st.session_state.get("col_jefe_pers_ok", False) and jef_nt != "(Según ciudad)":
                     fila_p["jefe_zona"] = jef_nt
                 ok, err = insertar_sb("personal", fila_p)
@@ -2752,9 +2768,13 @@ def dialogo_gestion_estado_trabajador():
             pla_re = r4.text_input("Placa:", value=_limpiar_txt(r_re.get("placa")))
             vinc_re = r5.selectbox("Vinculación:", vinc_opts, index=idx_vinc)
 
-            r6, r7 = st.columns(2)
+            desc_opts_re = ["Sin definir / Rotativo"] + DIAS_ES
+            desc_prev_re = _limpiar_txt(r_re.get("dia_descanso"))
+            idx_desc_re = desc_opts_re.index(desc_prev_re) if desc_prev_re in desc_opts_re else 0
+            r6, r7, r8 = st.columns(3)
             f_reingreso = r6.date_input("Fecha de reingreso:", value=hoy_co())
-            pin_re = r7.text_input("PIN de acceso:", value=_limpiar_txt(r_re.get("pin")) or ced_re[-4:].zfill(4), max_chars=6)
+            desc_re = r7.selectbox("Día descanso pactado:", desc_opts_re, index=idx_desc_re)
+            pin_re = r8.text_input("PIN de acceso:", value=_limpiar_txt(r_re.get("pin")) or ced_re[-4:].zfill(4), max_chars=6)
 
             if st.form_submit_button("✅ Confirmar Reactivación (Reingreso)", type="primary", use_container_width=True):
                 pin_ok = ("".join(ch for ch in _limpiar_txt(pin_re) if ch.isdigit()) or ced_re[-4:]).zfill(4)
@@ -2777,6 +2797,8 @@ def dialogo_gestion_estado_trabajador():
                     campos_re["fecha_retiro"] = None
                 if "fecha_corte" in cols_pers_db:
                     campos_re["fecha_corte"] = None
+                if "dia_descanso" in cols_pers_db:
+                    campos_re["dia_descanso"] = None if desc_re == "Sin definir / Rotativo" else desc_re
 
                 ok, err = actualizar_personal_sb(ced_re, campos_re)
                 if ok:
@@ -5662,8 +5684,8 @@ def render_tab_personal_y_usuarios():
             ]
 
         orden_pref = [
-            "cedula", "nombre_completo", "ciudad", "jefe_zona", "estado", "vehiculo",
-            "vinculacion", "cenco_base", "celular", "placa", "pin",
+            "cedula", "nombre_completo", "ciudad", "jefe_zona", "estado", "dia_descanso",
+            "vehiculo", "vinculacion", "cenco_base", "celular", "placa", "pin",
             "fecha_ingreso", "fecha_corte", "id", "creado_en",
         ]
         cols_mostrar = [c for c in orden_pref if c in df_pv.columns] + [c for c in df_pv.columns if c not in orden_pref]
