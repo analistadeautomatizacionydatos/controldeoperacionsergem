@@ -186,6 +186,70 @@ def _limpiar_time_sql(val) -> str | None:
     return None
 
 
+def _a_fecha_str_segura(val) -> str:
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return ""
+    try:
+        if pd.isna(val):
+            return ""
+    except Exception:
+        pass
+    if isinstance(val, (date, datetime)):
+        return val.strftime("%Y-%m-%d")
+    s = _limpiar_txt(val)
+    if not s or len(s) < 10:
+        return ""
+    return s[:10]
+
+
+def _a_date_obj_seguro(val) -> date | None:
+    s = _a_fecha_str_segura(val)
+    if not s:
+        return None
+    try:
+        return datetime.strptime(s, "%Y-%m-%d").date()
+    except Exception:
+        return None
+
+
+def _construir_meta_personal_map(df_p: pd.DataFrame | None) -> dict[str, dict]:
+    """Construye en O(N) un mapa {cedula: {estado, fecha_corte, ciudad, nombre}} para filtros Freeway."""
+    if df_p is None or df_p.empty or "cedula" not in df_p.columns:
+        return {}
+    n = len(df_p)
+    ceds = df_p["cedula"].tolist()
+    ests = df_p["estado"].tolist() if "estado" in df_p.columns else ["Activo"] * n
+    cius = df_p["ciudad"].tolist() if "ciudad" in df_p.columns else [""] * n
+    noms = df_p["nombre_completo"].tolist() if "nombre_completo" in df_p.columns else [""] * n
+    f_ret_col = df_p["fecha_retiro"].tolist() if "fecha_retiro" in df_p.columns else [None] * n
+    f_cor_col = df_p["fecha_corte"].tolist() if "fecha_corte" in df_p.columns else [None] * n
+
+    meta: dict[str, dict] = {}
+    for ced_v, est_v, ciu_v, nom_v, fr_v, fc_v in zip(ceds, ests, cius, noms, f_ret_col, f_cor_col):
+        ck = _limpiar_txt(ced_v)
+        if not ck:
+            continue
+        fc = _a_fecha_str_segura(fr_v) or _a_fecha_str_segura(fc_v)
+        meta[ck] = {
+            "estado": _limpiar_txt(est_v) or "Activo",
+            "fecha_corte": fc,
+            "ciudad": _limpiar_txt(ciu_v).upper() or "NACIONAL",
+            "nombre": _limpiar_txt(nom_v),
+        }
+    return meta
+
+
+def _oculto_por_corte_retiro(ced: str, f_ini_str: str, meta_pers: dict[str, dict]) -> bool:
+    """Regla Freeway: si el colaborador está retirado/inactivo y su fecha_corte < f_ini_str, no mostrarlo."""
+    if not f_ini_str or not meta_pers:
+        return False
+    m = meta_pers.get(_limpiar_txt(ced))
+    if not m or m["estado"] == "Activo":
+        return False
+    fc = m["fecha_corte"]
+    return bool(fc and f_ini_str > fc)
+
+
 def _normalizar_ciudad(val) -> str:
     txt = _limpiar_txt(val).upper()
     for t, s in (("Á", "A"), ("É", "E"), ("Í", "I"), ("Ó", "O"), ("Ú", "U"), ("Ñ", "N")):
@@ -649,6 +713,9 @@ def _normalizar_df_cargado(clave: str, df: pd.DataFrame) -> pd.DataFrame:
             df["pin"] = df["pin"].apply(lambda x: _limpiar_txt(x).zfill(4) if _limpiar_txt(x) else "")
         if "jefe_zona" in df.columns:
             df["jefe_zona"] = df["jefe_zona"].apply(_limpiar_txt)
+        for col_fp in ("fecha_ingreso", "fecha_corte", "fecha_retiro"):
+            if col_fp in df.columns:
+                df[col_fp] = df[col_fp].apply(_a_fecha_str_segura)
     elif clave == "df_zonas_ciudades":
         for col_z in ("ciudad_norm", "ciudad_nombre", "jefe_zona", "actualizado_por"):
             if col_z in df.columns:
@@ -925,6 +992,12 @@ st.markdown(
     .p-vac  { background: #CFFAFE; color: #155E75; border-color: #67E8F9; }
     .p-inc  { background: #FEE2E2; color: #991B1B; border-color: #FCA5A5; }
     .p-perm { background: #FCE7F3; color: #9D174D; border-color: #F9A8D4; }
+    .p-ret  { background: #F1F5F9; color: #94A3B8; border: 1px dashed #CBD5E1; font-weight: 600; font-size: 10px; }
+    .ret-badge {
+        display: inline-block; font-size: 9px; font-weight: 700;
+        color: #991B1B; background: #FEE2E2; border: 1px solid #FCA5A5;
+        border-radius: 4px; padding: 0 4px; margin-left: 4px; vertical-align: middle;
+    }
     .desc-alert { background: #FEE2E2 !important; color: #991B1B !important; }
     .desc-ok    { color: #166534 !important; }
     .hrs-over   { background: #FEF3C7 !important; color: #92400E !important; }
@@ -1465,27 +1538,33 @@ def _construir_filas_base_matriz(
     f_ciu: str,
     f_busq: str,
     incluir_sin_turno: bool,
+    f_ini_str: str = "",
 ) -> list[tuple[str, str, str]]:
-    """Devuelve lista ordenada de (ciudad, nombre, cedula) respetando filtros activos."""
+    """Devuelve lista ordenada de (ciudad, nombre, cedula) respetando filtros y corte de retiro (estilo Freeway)."""
     personas_set = {}
     if not df_rango.empty:
         for (ciu, nom, ced), _ in df_rango.groupby(["ciudad", "mensajero", "cedula"]):
             personas_set[_limpiar_txt(ced)] = (str(ciu), str(nom), _limpiar_txt(ced))
 
     if incluir_sin_turno and not df_p.empty:
-        act = df_p[df_p["estado"] == "Activo"].copy()
-        act = filtrar_df_por_jefe_sel(act, f_jefe, col_ciudad="ciudad")
+        cand = filtrar_df_por_jefe_sel(df_p, f_jefe, col_ciudad="ciudad")
         if f_ciu != "Todas":
-            act = act[act["ciudad"] == f_ciu]
+            cand = cand[cand["ciudad"] == f_ciu]
         if f_busq:
-            act = act[
-                act["nombre_completo"].astype(str).str.lower().str.contains(f_busq, na=False)
-                | act["cedula"].astype(str).str.lower().str.contains(f_busq, na=False)
+            cand = cand[
+                cand["nombre_completo"].astype(str).str.lower().str.contains(f_busq, na=False)
+                | cand["cedula"].astype(str).str.lower().str.contains(f_busq, na=False)
             ]
-        for _, rp in act.iterrows():
-            ced_k = _limpiar_txt(rp["cedula"])
-            if ced_k and ced_k not in personas_set:
-                personas_set[ced_k] = (str(rp.get("ciudad") or "NACIONAL"), str(rp["nombre_completo"]), ced_k)
+        meta_cand = _construir_meta_personal_map(cand)
+        for ced_k, m in meta_cand.items():
+            if ced_k in personas_set:
+                continue
+            es_activo = (m["estado"] == "Activo")
+            fc = m["fecha_corte"]
+            # Estilo Freeway: retirado/inactivo con fecha_corte se muestra si f_ini <= fecha_corte;
+            # si no tiene fecha_corte, solo aparece cuando tiene turnos reales en df_rango.
+            if es_activo or (fc and f_ini_str and f_ini_str <= fc):
+                personas_set[ced_k] = (m["ciudad"], m["nombre"], ced_k)
 
     return sorted(personas_set.values(), key=lambda x: (x[0], x[1]))
 
@@ -1849,6 +1928,32 @@ def dialogo_editar_celda(cedula_ini: str | None = None, fecha_ini_str: str | Non
     if df_p.empty:
         st.error("No hay colaboradores disponibles dentro de tu zona asignada.")
         return
+
+    if cedula_ini:
+        ced_ini_c = _limpiar_txt(cedula_ini)
+        m_ret = df_p[df_p["cedula"].apply(_limpiar_txt) == ced_ini_c]
+        if not m_ret.empty and _limpiar_txt(m_ret.iloc[0].get("estado")) != "Activo":
+            rr = m_ret.iloc[0]
+            est_rr = _limpiar_txt(rr.get("estado"))
+            fc_rr = _a_fecha_str_segura(rr.get("fecha_retiro")) or _a_fecha_str_segura(rr.get("fecha_corte"))
+            nom_rr = _limpiar_txt(rr.get("nombre_completo"))
+            txt_corte = f" (último día laborado: **{fc_rr}**)" if fc_rr else " (sin fecha de corte registrada)"
+            st.warning(
+                f"🔒 **{nom_rr}** (`{ced_ini_c}`) figura como **{est_rr}**{txt_corte}. "
+                "Esta vista es histórica de **solo lectura**. Si regresó a laborar, reactívalo primero en "
+                "**🔄 Retirar / Reactivar Trabajador**."
+            )
+            if fecha_ini_str and not df_m.empty:
+                df_m_h = df_m[
+                    (df_m["cedula"].astype(str).str.strip() == ced_ini_c)
+                    & (df_m["fecha"].astype(str).str[:10] == fecha_ini_str[:10])
+                ]
+                if not df_m_h.empty:
+                    cols_h = [c for c in ["fecha", "tipo_novedad", "punto_venta", "empresa_cliente", "hora_prog_inicio", "hora_prog_fin", "observacion_malla"] if c in df_m_h.columns]
+                    st.dataframe(df_m_h[cols_h], use_container_width=True, hide_index=True)
+                else:
+                    st.info(f"No hay programación registrada para el **{fecha_ini_str[:10]}**.")
+            return
 
     df_act = df_p[df_p["estado"] == "Activo"].sort_values(by="nombre_completo")
     if df_act.empty:
@@ -2230,15 +2335,22 @@ def dialogo_clonar_semana(ciudad_default: str, jefe_default: str = "Todos"):
             st.warning("No se encontraron registros en la semana origen con esos filtros.")
             return
 
+        meta_clon = _construir_meta_personal_map(st.session_state.get("df_personal", pd.DataFrame()))
         delta_dias = (f_dest - f_orig).days
         filas_new = []
         omitidos_ex = 0
+        omitidos_ret = 0
         for _, r in sub.iterrows():
             dt_o = datetime.strptime(r["fecha"], "%Y-%m-%d").date()
             f_nueva = (dt_o + timedelta(days=delta_dias)).strftime("%Y-%m-%d")
             if es_fecha_congelada(f_nueva):
                 continue
             ced_k = _limpiar_txt(r["cedula"])
+            mp_k = meta_clon.get(ced_k)
+            if mp_k and mp_k["estado"] != "Activo":
+                if (not mp_k["fecha_corte"]) or (f_nueva > mp_k["fecha_corte"]):
+                    omitidos_ret += 1
+                    continue
             blq_k = int(_limpiar_float(r.get("bloque"), 1))
             if (not sobrescribir_dest) and ((f_nueva, ced_k, blq_k) in dest_existentes_keys):
                 omitidos_ex += 1
@@ -2286,7 +2398,12 @@ def dialogo_clonar_semana(ciudad_default: str, jefe_default: str = "Todos"):
                 },
             )
             cargar_todo(False)
-            extra_om = f" ({omitidos_ex} días ya programados fueron respetados)." if omitidos_ex > 0 else "."
+            notas_om = []
+            if omitidos_ex > 0:
+                notas_om.append(f"{omitidos_ex} día(s) ya programado(s) respetado(s)")
+            if omitidos_ret > 0:
+                notas_om.append(f"{omitidos_ret} turno(s) de personal retirado omitido(s)")
+            extra_om = f" ({'; '.join(notas_om)})." if notas_om else "."
             st.session_state["flash_msg"] = ("success", f"✅ Semana clonada: {len(filas_new)} turnos/descansos generados{extra_om}")
             st.rerun()
         else:
@@ -2517,16 +2634,23 @@ def dialogo_gestion_estado_trabajador():
 
         c1, c2 = st.columns(2)
         nuevo_estado = c1.selectbox("Estado final:", ESTADOS_RETIRO, key="sel_est_ret")
-        fecha_corte = c2.date_input("Fecha de retiro / corte:", value=hoy_co(), key="dt_corte_ret")
+        fecha_corte = c2.date_input(
+            "Último día laborado (Fecha de corte):",
+            value=hoy_co(),
+            help="En la Matriz de Turnos seguirá visible si el periodo consultado inicia igual o antes de esta fecha; desde el día siguiente dejará de aparecer.",
+            key="dt_corte_ret",
+        )
         limpiar_malla_futura = st.checkbox(
-            "🧹 Eliminar turnos futuros programados en malla desde esta fecha en adelante (protege históricos y cortes congelados)",
+            "🧹 Eliminar turnos posteriores al último día laborado (protege ese día, históricos y cortes congelados)",
             value=True,
             key="chk_limpiar_malla_ret",
         )
 
+        dia_sig = (fecha_corte + timedelta(days=1)).strftime("%Y-%m-%d")
         st.info(
-            f"🔒 Al confirmar, **{nom_ret}** (`{ced_ret}`) pasará a estado **{nuevo_estado}** y no podrá registrar nuevos turnos. "
-            "Todas sus marcaciones anteriores y liquidaciones quedan 100% protegidas."
+            f"🔒 Al confirmar, **{nom_ret}** (`{ced_ret}`) pasará a estado **{nuevo_estado}** con último día laborado el "
+            f"**{fecha_corte.strftime('%Y-%m-%d')}**. Seguirá visible en la Matriz al consultar fechas ≤ **{fecha_corte.strftime('%Y-%m-%d')}**, "
+            f"dejará de aparecer desde el **{dia_sig}**, y sus marcaciones y liquidaciones quedan protegidas."
         )
 
         if st.button("🔒 Confirmar Retiro / Inactivación", type="primary", use_container_width=True, key="btn_conf_ret_trab"):
@@ -2544,7 +2668,7 @@ def dialogo_gestion_estado_trabajador():
                     f_cut_str = fecha_corte.strftime("%Y-%m-%d")
                     df_mf = df_m_all[
                         (df_m_all["cedula"].astype(str).str.strip() == ced_ret)
-                        & (df_m_all["fecha"].astype(str).str[:10] >= f_cut_str)
+                        & (df_m_all["fecha"].astype(str).str[:10] > f_cut_str)
                     ]
                     fechas_del = sorted({
                         str(fs)[:10]
@@ -3030,6 +3154,7 @@ def _render_matriz_html(
     fechas_rango: list[str],
     alto_expandido: bool,
     url_base_params: dict,
+    meta_pers: dict[str, dict] | None = None,
 ):
     legend_html = (
         '<div class="malla-legend">'
@@ -3041,6 +3166,7 @@ def _render_matriz_html(
         '<span class="leg-item"><span class="leg-dot" style="background:#CFFAFE;border-color:#67E8F9;"></span>Vacaciones (VAC)</span>'
         '<span class="leg-item"><span class="leg-dot" style="background:#FEE2E2;border-color:#FCA5A5;"></span>Incapacidad (INC)</span>'
         '<span class="leg-item"><span class="leg-dot" style="background:#FCE7F3;border-color:#F9A8D4;"></span>Permiso (PERM)</span>'
+        '<span class="leg-item"><span class="leg-dot" style="background:#F1F5F9;border:1px dashed #CBD5E1;"></span>Retirado (post-corte)</span>'
         '<span style="margin-left:auto;color:#0F2942;font-weight:700;font-size:0.76rem;">🖱️ Haz clic en cualquier casilla (o en +) para programar por rango de fechas</span>'
         '</div>'
     )
@@ -3083,6 +3209,9 @@ def _render_matriz_html(
         cls_zebra = "r-odd" if idx_row % 2 == 0 else "r-even"
         tot_hrs = tot_ext = tot_noc = tot_df = 0.0
         cnt_desc = cnt_turnos = 0
+        m_p = meta_pers.get(ced) if meta_pers else None
+        es_ret = bool(m_p and m_p["estado"] != "Activo")
+        fc_ret = m_p["fecha_corte"] if m_p else ""
 
         day_tds = []
         for fs in fechas_rango:
@@ -3100,7 +3229,8 @@ def _render_matriz_html(
                 pv = _limpiar_txt(r.get("punto_venta"))
                 obs_m = _limpiar_txt(r.get("observacion_malla"))
                 extra_b = f" (+{len(registros_celda)-1} blq)" if len(registros_celda) > 1 else ""
-                tooltip = html.escape(f"Clic para editar | {nom} | {fs} | {nov} | {pv} | {hi}-{hf}{extra_b} | {obs_m}")
+                aviso_ret_t = f" [Retirado — corte {fc_ret}]" if (es_ret and fc_ret and fs > fc_ret) else ""
+                tooltip = html.escape(f"Clic para {'ver' if es_ret else 'editar'} | {nom} | {fs} | {nov} | {pv} | {hi}-{hf}{extra_b}{aviso_ret_t} | {obs_m}")
                 cls_pill = _clase_color_turno(nov, hi)
 
                 if nov in ("TURNO", "APOYO"):
@@ -3122,15 +3252,27 @@ def _render_matriz_html(
                         cnt_desc += 1
                     inner = f'<span class="pill {cls_pill}">{cod}</span>'
                 day_tds.append(f'<td class="day-cell"><a class="cell-link" href="{href}" target="_self" title="{tooltip}">{inner}</a></td>')
+            elif es_ret and fc_ret and fs > fc_ret:
+                tip_ret = html.escape(f"Retirado (último día laborado: {fc_ret}). Para volver a programarlo, reactívalo en Retirar / Reactivar Trabajador.")
+                day_tds.append(f'<td class="day-cell" title="{tip_ret}"><span class="pill p-ret">RET</span></td>')
             else:
-                tip_e = html.escape(f"Clic para asignar turno o novedad a {nom} el {fs}")
+                tip_e = html.escape(
+                    f"Colaborador retirado ({fc_ret or 'sin fecha de corte'}). Clic para ver detalle."
+                    if es_ret else f"Clic para asignar turno o novedad a {nom} el {fs}"
+                )
                 day_tds.append(f'<td class="day-cell"><a class="cell-link" href="{href}" target="_self" title="{tip_e}"><span class="cell-empty-hint">+</span></a></td>')
 
         cls_desc = " desc-alert" if (cnt_turnos >= 6 and cnt_desc == 0) else " desc-ok"
         cls_hrs = " hrs-over" if tot_hrs > umbral_hrs_alerta else ""
+        badge_nom = ""
+        tip_nom = str(nom)
+        if es_ret:
+            corte_corto = f"{fc_ret[8:10]}/{fc_ret[5:7]}" if fc_ret else ""
+            badge_nom = f'<span class="ret-badge">RET {corte_corto}</span>' if corte_corto else '<span class="ret-badge">RET</span>'
+            tip_nom = f"{nom} | {m_p['estado']}" + (f" (último día laborado: {fc_ret})" if fc_ret else "")
         rows_html.append(
             f'<tr class="{cls_zebra}">'
-            f'<td class="st-l1" title="{html.escape(str(nom))}">{html.escape(str(nom))}</td>'
+            f'<td class="st-l1" title="{html.escape(tip_nom)}">{html.escape(str(nom))}{badge_nom}</td>'
             f'<td class="st-l2">{html.escape(str(ced))}</td>'
             f'<td class="st-l3" title="{html.escape(str(ciu))}">{html.escape(str(ciu))}</td>'
             + "".join(day_tds)
@@ -3468,11 +3610,16 @@ def render_tab_malla():
         st.warning("⚠️ El rango visual máximo recomendado es de 45 días.")
         f_fin = f_ini + timedelta(days=44)
 
+    f_ini_str = f_ini.strftime("%Y-%m-%d")
+    meta_pers_all = _construir_meta_personal_map(st.session_state.get("df_personal", pd.DataFrame()))
     fechas_rango = [(f_ini + timedelta(days=i)).strftime("%Y-%m-%d") for i in range((f_fin - f_ini).days + 1)]
     df_rango = df_f[df_f["fecha"].isin(fechas_rango)].copy() if not df_f.empty else pd.DataFrame()
+    if not df_rango.empty and meta_pers_all:
+        mask_vis = [not _oculto_por_corte_retiro(c, f_ini_str, meta_pers_all) for c in df_rango["cedula"].tolist()]
+        df_rango = df_rango[mask_vis].copy()
 
     incluir_auto = mostrar_sin_prog or df_rango.empty
-    personas_matriz = _construir_filas_base_matriz(df_rango, df_p, f_jefe, f_ciu, f_busq, incluir_sin_turno=incluir_auto)
+    personas_matriz = _construir_filas_base_matriz(df_rango, df_p, f_jefe, f_ciu, f_busq, incluir_sin_turno=incluir_auto, f_ini_str=f_ini_str)
 
     if rol_actual in ("jefe_zona", "admin_sergem"):
         render_aviso_pendientes_malla(rol_actual, f_jefe)
@@ -3523,7 +3670,7 @@ def render_tab_malla():
                 "p_cli": f_cli,
                 "p_cmp": "1" if st.session_state.modo_compacto else "0",
             }
-            _render_matriz_html(df_rango, personas_matriz, fechas_rango, st.session_state.modo_compacto, url_params)
+            _render_matriz_html(df_rango, personas_matriz, fechas_rango, st.session_state.modo_compacto, url_params, meta_pers=meta_pers_all)
 
     with sub_sem:
         sc1, sc2 = st.columns([1, 2.5])
@@ -5431,50 +5578,58 @@ def render_tab_personal_y_usuarios():
                         if not mp_prev.empty:
                             reg_prev = mp_prev.iloc[0]
 
-                    pin_ok = (_limpiar_txt(pin_p) or ced_ok[-4:]).zfill(4)
-                    fila_adm_p = {
-                        "cedula": ced_ok,
-                        "pin": pin_ok,
-                        "nombre_completo": nom_ok,
-                        "celular": _limpiar_txt(cel_p) or None,
-                        "placa": _limpiar_txt(pla_p).upper() or None,
-                        "vehiculo": veh_p,
-                        "vinculacion": vinc_p,
-                        "ciudad": _limpiar_txt(ciu_p).upper() or "SANTIAGO DE CALI",
-                        "cenco_base": _limpiar_txt(cc_p) or None,
-                        "estado": est_p,
-                    }
-                    if st.session_state.get("col_jefe_pers_ok", False):
-                        fila_adm_p["jefe_zona"] = None if jef_adm_p == "(Según ciudad)" else jef_adm_p
-                    ok, err = upsert_sb("personal", [fila_adm_p], on_conflict="cedula")
-                    if ok:
-                        acc_p = "ACTUALIZAR_PERSONAL" if reg_prev is not None else "CREAR_PERSONAL"
-                        det_ant_p = (
-                            {
-                                "nombre_completo": _limpiar_txt(reg_prev.get("nombre_completo")),
-                                "ciudad": _limpiar_txt(reg_prev.get("ciudad")),
-                                "vehiculo": _limpiar_txt(reg_prev.get("vehiculo")),
-                                "vinculacion": _limpiar_txt(reg_prev.get("vinculacion")),
-                                "cenco_base": _limpiar_txt(reg_prev.get("cenco_base")),
-                                "estado": _limpiar_txt(reg_prev.get("estado")),
-                            }
-                            if reg_prev is not None else None
+                    est_prev = _limpiar_txt(reg_prev.get("estado")) if reg_prev is not None else ""
+                    if reg_prev is not None and est_prev != "Activo" and est_p == "Activo":
+                        st.warning(
+                            f"⚠️ La cédula **{ced_ok}** ({_limpiar_txt(reg_prev.get('nombre_completo'))}) ya existe como **{est_prev}**. "
+                            "Para no perder su trazabilidad ni crear duplicados, reactívala usando el botón "
+                            "**🔄 Retirar / Reactivar Trabajador** (esto limpia su fecha de corte y registra el reingreso)."
                         )
-                        log_traza(
-                            modulo="Personal",
-                            accion=acc_p,
-                            tabla_afectada="personal",
-                            registro_id=ced_ok,
-                            ciudad=fila_adm_p["ciudad"],
-                            descripcion=f"{'Actualizó' if reg_prev is not None else 'Creó'} colaborador {nom_ok} ({ced_ok}) desde panel Admin | Estado: {est_p}",
-                            detalle_anterior=det_ant_p,
-                            detalle_nuevo={k: v for k, v in fila_adm_p.items() if k != "pin"},
-                        )
-                        cargar_todo(False)
-                        st.session_state["flash_msg"] = ("success", f"✅ Colaborador {nom_ok} guardado (PIN `{pin_ok}`).")
-                        st.rerun()
                     else:
-                        st.error(f"Error: {err}")
+                        pin_ok = (_limpiar_txt(pin_p) or ced_ok[-4:]).zfill(4)
+                        fila_adm_p = {
+                            "cedula": ced_ok,
+                            "pin": pin_ok,
+                            "nombre_completo": nom_ok,
+                            "celular": _limpiar_txt(cel_p) or None,
+                            "placa": _limpiar_txt(pla_p).upper() or None,
+                            "vehiculo": veh_p,
+                            "vinculacion": vinc_p,
+                            "ciudad": _limpiar_txt(ciu_p).upper() or "SANTIAGO DE CALI",
+                            "cenco_base": _limpiar_txt(cc_p) or None,
+                            "estado": est_p,
+                        }
+                        if st.session_state.get("col_jefe_pers_ok", False):
+                            fila_adm_p["jefe_zona"] = None if jef_adm_p == "(Según ciudad)" else jef_adm_p
+                        ok, err = upsert_sb("personal", [fila_adm_p], on_conflict="cedula")
+                        if ok:
+                            acc_p = "ACTUALIZAR_PERSONAL" if reg_prev is not None else "CREAR_PERSONAL"
+                            det_ant_p = (
+                                {
+                                    "nombre_completo": _limpiar_txt(reg_prev.get("nombre_completo")),
+                                    "ciudad": _limpiar_txt(reg_prev.get("ciudad")),
+                                    "vehiculo": _limpiar_txt(reg_prev.get("vehiculo")),
+                                    "vinculacion": _limpiar_txt(reg_prev.get("vinculacion")),
+                                    "cenco_base": _limpiar_txt(reg_prev.get("cenco_base")),
+                                    "estado": _limpiar_txt(reg_prev.get("estado")),
+                                }
+                                if reg_prev is not None else None
+                            )
+                            log_traza(
+                                modulo="Personal",
+                                accion=acc_p,
+                                tabla_afectada="personal",
+                                registro_id=ced_ok,
+                                ciudad=fila_adm_p["ciudad"],
+                                descripcion=f"{'Actualizó' if reg_prev is not None else 'Creó'} colaborador {nom_ok} ({ced_ok}) desde panel Admin | Estado: {est_p}",
+                                detalle_anterior=det_ant_p,
+                                detalle_nuevo={k: v for k, v in fila_adm_p.items() if k != "pin"},
+                            )
+                            cargar_todo(False)
+                            st.session_state["flash_msg"] = ("success", f"✅ Colaborador {nom_ok} guardado (PIN `{pin_ok}`).")
+                            st.rerun()
+                        else:
+                            st.error(f"Error: {err}")
 
     render_bloque_zonas_ciudades()
     render_bloque_pendientes_malla(contexto_key="admin", expanded_default=False)
@@ -5513,12 +5668,22 @@ def render_tab_personal_y_usuarios():
         ]
         cols_mostrar = [c for c in orden_pref if c in df_pv.columns] + [c for c in df_pv.columns if c not in orden_pref]
         df_pv_edit = df_pv[cols_mostrar].sort_values(by=["jefe_zona", "ciudad", "nombre_completo"]).reset_index(drop=True).copy()
+        col_corte_nombre = "fecha_retiro" if "fecha_retiro" in cols_mostrar else ("fecha_corte" if "fecha_corte" in cols_mostrar else None)
+        if col_corte_nombre:
+            df_pv_edit[col_corte_nombre] = df_pv_edit[col_corte_nombre].apply(_a_date_obj_seguro)
         opciones_jefe_ed = ["Sin asignar"] + jefes_lista_act
+        cols_editables_adm = []
+        if col_jefe_pers_ok:
+            cols_editables_adm.append("jefe_zona")
+        if col_corte_nombre:
+            cols_editables_adm.append(col_corte_nombre)
 
         st.caption(
             f"Mostrando **{len(df_pv_edit)}** de **{len(df_p_all)}** colaboradores registrados. "
-            "Haz doble clic en la celda **`jefe_zona`** para asignar o cambiar el Jefe de Zona y pulsa **💾 Guardar Asignación de Jefe de Zona** "
-            "(si vuelves a elegir `Sin asignar`, el colaborador heredará el jefe de su ciudad si esta tiene uno asignado)."
+            "Haz doble clic en **`jefe_zona`** para asignar/cambiar el Jefe de Zona "
+            "(si vuelves a elegir `Sin asignar`, heredará el jefe de su ciudad si esta tiene uno) "
+            + (f"o en **`{col_corte_nombre}`** para corregir el último día laborado de personal retirado/inactivo, " if col_corte_nombre else "")
+            + "y pulsa **💾 Guardar Cambios (Jefe / Corte)**."
         )
         if not col_jefe_pers_ok:
             st.info(
@@ -5526,21 +5691,30 @@ def render_tab_personal_y_usuarios():
                 "`configurar_jefes_zona_y_asignacion.sql` en Supabase y pulsa **🔄 Sincronizar Supabase**."
             )
 
+        col_cfg_adm = {
+            "jefe_zona": st.column_config.SelectboxColumn(
+                "jefe_zona",
+                options=opciones_jefe_ed,
+                required=True,
+                help="Selecciona el Jefe de Zona responsable de este colaborador.",
+                width="medium",
+            ),
+        }
+        if col_corte_nombre:
+            col_cfg_adm[col_corte_nombre] = st.column_config.DateColumn(
+                col_corte_nombre,
+                format="YYYY-MM-DD",
+                help="Último día laborado (solo para personal retirado/inactivo). En la Matriz se muestra hasta esta fecha.",
+                width="medium",
+            )
+
         ed_ver = st.session_state.get("ed_ver", 0)
         ed_pv = st.data_editor(
             df_pv_edit,
             use_container_width=True,
             hide_index=True,
-            disabled=[c for c in cols_mostrar if c != "jefe_zona"],
-            column_config={
-                "jefe_zona": st.column_config.SelectboxColumn(
-                    "jefe_zona",
-                    options=opciones_jefe_ed,
-                    required=True,
-                    help="Selecciona el Jefe de Zona responsable de este colaborador.",
-                    width="medium",
-                ),
-            },
+            disabled=[c for c in cols_mostrar if c not in cols_editables_adm],
+            column_config=col_cfg_adm,
             key=f"ed_base_personal_adm_{ed_ver}_{f_j_p}_{f_c_p}_{f_e_p}_{f_b_p}_{solo_sin_jz}",
         )
 
@@ -5552,14 +5726,20 @@ def render_tab_personal_y_usuarios():
             disabled=not (col_jefe_pers_ok and st.session_state.get("tabla_zonas_ok", False)),
         )
         if cb_z2.button(
-            "💾 Guardar Asignación de Jefe de Zona",
+            "💾 Guardar Cambios (Jefe / Corte)",
             type="primary",
             use_container_width=True,
             key="btn_guardar_jefe_pers_adm",
-            disabled=not col_jefe_pers_ok,
+            disabled=not cols_editables_adm,
         ):
             mapa_orig_jp = {
-                _limpiar_txt(ro["cedula"]): (_limpiar_txt(ro["jefe_zona"]), _limpiar_txt(ro.get("ciudad")).upper(), _limpiar_txt(ro.get("nombre_completo")))
+                _limpiar_txt(ro["cedula"]): (
+                    _limpiar_txt(ro["jefe_zona"]),
+                    _a_fecha_str_segura(ro[col_corte_nombre]) if col_corte_nombre else "",
+                    _limpiar_txt(ro.get("estado")),
+                    _limpiar_txt(ro.get("ciudad")).upper(),
+                    _limpiar_txt(ro.get("nombre_completo")),
+                )
                 for _, ro in df_pv_edit.iterrows()
             }
             cambios_jp = 0
@@ -5571,26 +5751,53 @@ def render_tab_personal_y_usuarios():
                 ced_r = _limpiar_txt(rn.get("cedula"))
                 if not ced_r or ced_r not in mapa_orig_jp:
                     continue
-                j_old, ciu_r, nom_r = mapa_orig_jp[ced_r]
-                j_new = _canonizar_jefe_zona(rn.get("jefe_zona")) or "Sin asignar"
-                if j_new == j_old:
+                j_old, fc_old, est_r, ciu_r, nom_r = mapa_orig_jp[ced_r]
+                j_new = (_canonizar_jefe_zona(rn.get("jefe_zona")) or "Sin asignar") if col_jefe_pers_ok else j_old
+                fc_new = _a_fecha_str_segura(rn.get(col_corte_nombre)) if col_corte_nombre else fc_old
+
+                cambio_j = col_jefe_pers_ok and (j_new != j_old)
+                cambio_fc = bool(col_corte_nombre) and (fc_new != fc_old)
+                if not cambio_j and not cambio_fc:
                     continue
-                payload_j = {"jefe_zona": None if j_new == "Sin asignar" else j_new}
-                ok_j, err_j = actualizar_personal_sb(ced_r, payload_j)
+
+                if cambio_fc and est_r == "Activo" and fc_new:
+                    errores_jp.append(
+                        f"Cédula {ced_r} ({nom_r}): está Activo; para fijarle fecha de corte usa el botón Retirar / Reactivar Trabajador."
+                    )
+                    if not cambio_j:
+                        continue
+                    cambio_fc = False
+
+                payload_upd = {}
+                det_ant_u = {}
+                det_new_u = {}
+                desc_partes = []
+                if cambio_j:
+                    payload_upd["jefe_zona"] = None if j_new == "Sin asignar" else j_new
+                    det_ant_u["jefe_zona"] = j_old
+                    det_new_u["jefe_zona"] = j_new
+                    desc_partes.append(f"Jefe '{j_old}' → '{j_new}'")
+                if cambio_fc and col_corte_nombre:
+                    payload_upd[col_corte_nombre] = fc_new or None
+                    det_ant_u[col_corte_nombre] = fc_old
+                    det_new_u[col_corte_nombre] = fc_new
+                    desc_partes.append(f"Corte '{fc_old or 'vacío'}' → '{fc_new or 'vacío'}'")
+
+                ok_j, err_j = actualizar_personal_sb(ced_r, payload_upd)
                 if ok_j:
                     cambios_jp += 1
                     eventos_jp.append({
                         "modulo": "Personal",
-                        "accion": "ASIGNAR_JEFE_ZONA",
+                        "accion": "ASIGNAR_JEFE_ZONA" if (cambio_j and not cambio_fc) else "ACTUALIZAR_PERSONAL",
                         "tabla_afectada": "personal",
                         "registro_id": ced_r,
                         "ciudad": ciu_r or "NACIONAL",
                         "jefe_zona": j_new if j_new != "Sin asignar" else "Nacional",
-                        "descripcion": f"Cambió Jefe de Zona de {nom_r} ({ced_r} — {ciu_r}) de '{j_old}' a '{j_new}'",
-                        "detalle_anterior": {"jefe_zona": j_old},
-                        "detalle_nuevo": {"jefe_zona": j_new},
+                        "descripcion": f"Actualizó {nom_r} ({ced_r} — {ciu_r}): {' | '.join(desc_partes)}",
+                        "detalle_anterior": det_ant_u,
+                        "detalle_nuevo": det_new_u,
                     })
-                    if asignar_ciu_auto and j_new != "Sin asignar" and ciu_r:
+                    if cambio_j and asignar_ciu_auto and j_new != "Sin asignar" and ciu_r:
                         ciu_n = _normalizar_ciudad(ciu_r)
                         if ciu_n and resolver_jefe_zona_por_ciudad(ciu_n) == "Sin asignar":
                             ciudades_auto_map.setdefault(ciu_n, set()).add(j_new)
@@ -5637,7 +5844,7 @@ def render_tab_personal_y_usuarios():
             if cambios_jp > 0:
                 log_traza_lote(eventos_jp)
                 cargar_todo(False)
-                msg_ok = f"✅ Se actualizó el Jefe de Zona de **{cambios_jp}** colaborador(es)."
+                msg_ok = f"✅ Se actualizaron **{cambios_jp}** colaborador(es) en Base Maestra de Personal."
                 if cius_guardadas:
                     msg_ok += f" También se asignó la cobertura regional: **{', '.join(cius_guardadas)}**."
                 if cius_conflicto:
@@ -5645,7 +5852,7 @@ def render_tab_personal_y_usuarios():
                 st.session_state["flash_msg"] = ("warning" if (errores_jp or cius_conflicto) else "success", msg_ok)
                 st.rerun()
             elif not errores_jp:
-                st.info("No se detectaron cambios nuevos en la columna `jefe_zona`.")
+                st.info("No se detectaron cambios nuevos en `jefe_zona` ni en `fecha_corte`.")
     else:
         st.info("Sin registros en `personal`.")
 
