@@ -3718,6 +3718,334 @@ def render_tab_digitacion_rapida():
                         st.error(f"Error: {err}")
 
 
+MOTIVOS_PENDIENTE_MALLA_LBL = {
+    "CEDULA_NO_EN_PERSONAL": "Colaborador en malla Excel, no creado en BD (cédula no registrada)",
+    "SIN_CEDULA_EN_PERSONAL": "Colaborador en malla Excel, no creado en BD (sin cédula en Excel)",
+}
+
+
+def _formatear_nota_pendiente_malla(texto: str) -> str:
+    txt = _limpiar_txt(texto)
+    return txt.replace(
+        "Cédula del Excel no existe en public.personal; verificar si es ingreso nuevo o corregir dígito.",
+        "La cédula venía en el Excel, pero no existe en la base de datos de Personal; confirma si es ingreso nuevo o corrige algún dígito.",
+    )
+
+
+def _normalizar_campo_pendiente(col_name: str, val) -> str:
+    raw = _limpiar_txt(val)
+    if col_name == "cedula_definitiva":
+        return "".join(ch for ch in raw if ch.isdigit())
+    if col_name == "nombre_definitivo":
+        return " ".join(raw.upper().split())
+    if col_name == "ciudad":
+        return raw.upper()
+    if col_name == "celular":
+        return "".join(ch for ch in raw if ch.isdigit())
+    if col_name == "placa":
+        return "".join(ch for ch in raw.upper() if ch.isalnum())
+    if col_name == "cenco_base":
+        return raw.upper()
+    return raw
+
+
+def _procesar_lote_pendientes_malla(filas_procesar: list[dict]) -> tuple[int, int, int, int, list[str], list[dict]]:
+    """Ejecuta en Supabase la creación/vinculación, carga de turnos y descarte de filas confirmadas."""
+    df_p_cur = st.session_state.get("df_personal", pd.DataFrame())
+    personal_map = {}
+    if not df_p_cur.empty:
+        for _, rp in df_p_cur.iterrows():
+            ck = _limpiar_txt(rp.get("cedula"))
+            if ck:
+                personal_map[ck] = dict(rp)
+
+    actor_nom = _limpiar_txt(st.session_state.auth.get("nombre")) or "Sistema"
+    ahora_iso = ahora_co().isoformat()
+
+    cnt_resueltos = 0
+    cnt_creados = 0
+    cnt_descartados = 0
+    cnt_turnos_ok = 0
+    errores_pm = []
+    eventos_pm = []
+
+    for item in filas_procesar:
+        acc = item["accion"]
+        pid = int(item["id"])
+        nom_raw_orig = item["nombre_excel_orig"]
+        ced_raw_orig = item["cedula_excel_orig"]
+        ciu_orig = item["ciudad_orig"]
+
+        if acc == "No aplica / Retirado":
+            ok_d, err_d = actualizar_pendiente_malla_sb(pid, {
+                "estado": "DESCARTADO",
+                "resuelto_por": actor_nom,
+                "resuelto_en": ahora_iso,
+                "observacion_resolucion": "Marcado como No aplica / Retirado desde la app.",
+            })
+            if ok_d:
+                cnt_descartados += 1
+                eventos_pm.append({
+                    "modulo": "Personal",
+                    "accion": "DESCARTAR_PENDIENTE_MALLA",
+                    "tabla_afectada": "malla_pendientes_personal",
+                    "registro_id": str(pid),
+                    "ciudad": ciu_orig,
+                    "descripcion": f"Descartó pendiente de malla #{pid} ({nom_raw_orig} — {ciu_orig}) como No aplica / Retirado",
+                    "detalle_anterior": {"nombre_excel": nom_raw_orig, "cedula_excel": ced_raw_orig},
+                    "detalle_nuevo": {"estado": "DESCARTADO"},
+                })
+            else:
+                errores_pm.append(f"#{pid} ({nom_raw_orig}): {err_d}")
+            continue
+
+        ced_ok = item["cedula_definitiva"]
+        nom_ok = item["nombre_definitivo"]
+        ciu_ok = item["ciudad"] or ciu_orig
+        veh_ok = item["vehiculo"] or "Moto"
+        cel_ok = item["celular"]
+        pla_ok = item["placa"]
+        vinc_ok = item["vinculacion"] or "Fijo / Planta"
+        cc_ok = item["cenco_base"]
+
+        if not ced_ok or len(ced_ok) < 5 or not nom_ok:
+            errores_pm.append(f"#{pid} ({nom_raw_orig}): debes ingresar una Cédula numérica (mín. 5 dígitos) y un Nombre Completo válido.")
+            continue
+
+        creado_nuevo = False
+        if ced_ok not in personal_map:
+            pin_ok = ced_ok[-4:].zfill(4)
+            fila_p = {
+                "cedula": ced_ok,
+                "pin": pin_ok,
+                "nombre_completo": nom_ok,
+                "celular": cel_ok or None,
+                "placa": pla_ok or None,
+                "vehiculo": veh_ok,
+                "vinculacion": vinc_ok,
+                "ciudad": ciu_ok,
+                "cenco_base": cc_ok or None,
+                "estado": "Activo",
+                "fecha_ingreso": hoy_co().strftime("%Y-%m-%d"),
+            }
+            ok_p, err_p = insertar_sb("personal", fila_p)
+            if not ok_p:
+                errores_pm.append(f"#{pid} ({nom_ok} / {ced_ok}): error creando en personal → {err_p}")
+                continue
+            personal_map[ced_ok] = dict(fila_p)
+            creado_nuevo = True
+            cnt_creados += 1
+            nom_malla = nom_ok
+            eventos_pm.append({
+                "modulo": "Personal",
+                "accion": "CREAR_PERSONAL",
+                "tabla_afectada": "personal",
+                "registro_id": ced_ok,
+                "ciudad": ciu_ok,
+                "descripcion": f"Creó colaborador {nom_ok} ({ced_ok}) desde Pendientes de Malla Inicial | Vehículo: {veh_ok} | CENCO: {cc_ok or 'Supernumerario'}",
+                "detalle_nuevo": {k: v for k, v in fila_p.items() if k != "pin"},
+            })
+        else:
+            reg_ex = personal_map[ced_ok]
+            nom_malla = _limpiar_txt(reg_ex.get("nombre_completo")) or nom_ok
+            campos_comp = {}
+            if cel_ok and not _limpiar_txt(reg_ex.get("celular")):
+                campos_comp["celular"] = cel_ok
+            if pla_ok and not _limpiar_txt(reg_ex.get("placa")):
+                campos_comp["placa"] = pla_ok
+            if cc_ok and not _limpiar_txt(reg_ex.get("cenco_base")):
+                campos_comp["cenco_base"] = cc_ok
+            if campos_comp:
+                ok_u, _ = actualizar_personal_sb(ced_ok, campos_comp)
+                if ok_u:
+                    reg_ex.update(campos_comp)
+
+        ok_t, turnos_rows, err_t = leer_turnos_pendientes_sb(pid)
+        if not ok_t:
+            errores_pm.append(f"#{pid} ({nom_malla}): error leyendo turnos pendientes → {err_t}")
+            continue
+
+        if turnos_rows:
+            filas_malla = []
+            for tr in turnos_rows:
+                ciu_tr = _limpiar_txt(tr.get("ciudad")).upper() or ciu_ok
+                filas_malla.append({
+                    "fecha": str(tr.get("fecha"))[:10],
+                    "cedula": ced_ok,
+                    "mensajero": nom_malla,
+                    "empresa_cliente": _limpiar_txt(tr.get("empresa_cliente")) or "Grupo Éxito",
+                    "cenco": _limpiar_txt(tr.get("cenco")) or cc_ok,
+                    "punto_venta": _limpiar_txt(tr.get("punto_venta")) or ciu_tr,
+                    "ciudad": ciu_tr,
+                    "bloque": int(tr.get("bloque") or 1),
+                    "hora_prog_inicio": _limpiar_time_sql(tr.get("hora_prog_inicio")) if tr.get("hora_prog_inicio") else None,
+                    "hora_prog_fin": _limpiar_time_sql(tr.get("hora_prog_fin")) if tr.get("hora_prog_fin") else None,
+                    "tipo_novedad": _limpiar_txt(tr.get("tipo_novedad")).upper() or "TURNO",
+                    "jefe_zona_carga": _limpiar_txt(tr.get("jefe_zona_carga")) or actor_nom,
+                    "observacion_malla": _limpiar_txt(tr.get("observacion_malla")),
+                })
+            ok_m, err_m = upsert_sb("malla_programacion", filas_malla, on_conflict="fecha,cedula,bloque")
+            if not ok_m:
+                errores_pm.append(f"#{pid} ({nom_malla} / {ced_ok}): error cargando turnos en malla → {err_m}")
+                continue
+            n_tur_carg = len(filas_malla)
+        else:
+            n_tur_carg = 0
+
+        obs_res = (
+            f"{'Creado en personal' if creado_nuevo else 'Vinculado a personal existente'} + {n_tur_carg} turno(s) cargado(s)."
+        )
+        ok_r, err_r = actualizar_pendiente_malla_sb(pid, {
+            "estado": "RESUELTO",
+            "cedula_resuelta": ced_ok,
+            "nombre_resuelto": nom_malla,
+            "resuelto_por": actor_nom,
+            "resuelto_en": ahora_iso,
+            "observacion_resolucion": obs_res,
+        })
+        if ok_r:
+            cnt_resueltos += 1
+            cnt_turnos_ok += n_tur_carg
+            eventos_pm.append({
+                "modulo": "Malla de Turnos",
+                "accion": "RESOLVER_PENDIENTE_MALLA",
+                "tabla_afectada": "malla_pendientes_personal",
+                "registro_id": str(pid),
+                "ciudad": ciu_ok,
+                "descripcion": f"Resolvió pendiente #{pid} → {nom_malla} ({ced_ok}) | {obs_res}",
+                "detalle_anterior": {"nombre_excel": nom_raw_orig, "cedula_excel": ced_raw_orig},
+                "detalle_nuevo": {
+                    "cedula_resuelta": ced_ok,
+                    "nombre_resuelto": nom_malla,
+                    "turnos_cargados": n_tur_carg,
+                    "creado_en_personal": creado_nuevo,
+                },
+            })
+        else:
+            errores_pm.append(f"#{pid} ({nom_malla}): turnos cargados pero falló marcar como RESUELTO → {err_r}")
+
+    return cnt_resueltos, cnt_creados, cnt_descartados, cnt_turnos_ok, errores_pm, eventos_pm
+
+
+@st.dialog("⚠️ Confirmar Procesamiento de Pendientes", width="large")
+def dialogo_confirmar_pendientes_malla():
+    payload = st.session_state.get("confirm_pm_payload")
+    if not payload:
+        st.info("No hay datos preparados para confirmar. Cierra esta ventana y vuelve a intentarlo.")
+        return
+
+    filas_procesar = payload.get("filas_procesar", [])
+    editadas_en_pendiente = payload.get("editadas_en_pendiente", [])
+    invalidas_activar = payload.get("invalidas_activar", [])
+    total_en_pendiente = int(payload.get("total_en_pendiente", 0))
+    ctx_key = payload.get("contexto_key", "zona")
+
+    st.markdown(
+        "¿Estás seguro de procesar estos cambios? Antes de continuar, **verifica que en la columna `Acción` "
+        "no diga `Pendiente`**, sino **`Activar y cargar`** o **`No aplica / Retirado`** (según corresponda)."
+    )
+
+    if not filas_procesar:
+        if editadas_en_pendiente:
+            st.warning(
+                "⚠️ **No hay filas listas para procesar, pero detectamos cambios en filas que siguen en `Pendiente`:**"
+            )
+            st.dataframe(pd.DataFrame(editadas_en_pendiente), use_container_width=True, hide_index=True)
+            st.info(
+                "Para no perder lo que acabas de escribir, vuelve a la tabla y cambia el campo **`Acción`** "
+                "a **`Activar y cargar`** o **`No aplica / Retirado`** antes de guardar."
+            )
+        else:
+            st.info(
+                "No se detectaron filas marcadas para procesar ni cambios en la tabla. "
+                "Cambia la columna **`Acción`** a **`Activar y cargar`** o **`No aplica / Retirado`** en las filas que quieras resolver."
+            )
+        if st.button("↩️ Volver y revisar columna Acción", type="primary", use_container_width=True, key=f"btn_pm_back_empty_{ctx_key}"):
+            st.session_state.pop("confirm_pm_payload", None)
+            st.rerun()
+        return
+
+    cnt_act = sum(1 for x in filas_procesar if x["accion"] == "Activar y cargar")
+    cnt_desc = sum(1 for x in filas_procesar if x["accion"] == "No aplica / Retirado")
+    tur_act = sum(int(x["turnos"]) for x in filas_procesar if x["accion"] == "Activar y cargar")
+    st.markdown(
+        f"**Resumen:** **{cnt_act}** para **Activar y cargar** (**{tur_act:,}** turnos) | "
+        f"**{cnt_desc}** para **No aplica / Retirado** | "
+        f"**{total_en_pendiente}** que seguirán en **Pendiente** (sin cambios en Supabase)."
+    )
+
+    vista_prev = [
+        {
+            "#": x["id"],
+            "Acción": x["accion"],
+            "Cédula": x["cedula_definitiva"] or "(vacía)",
+            "Nombre Completo": x["nombre_definitivo"] or "(vacío)",
+            "Ciudad": x["ciudad"],
+            "Vehículo": x["vehiculo"] or "Moto (por defecto)",
+            "Vinculación": x["vinculacion"] or "Fijo / Planta (por defecto)",
+            "Turnos": int(x["turnos"]) if x["accion"] == "Activar y cargar" else 0,
+        }
+        for x in filas_procesar
+    ]
+    st.dataframe(pd.DataFrame(vista_prev), use_container_width=True, hide_index=True)
+
+    if invalidas_activar:
+        st.error(
+            "❌ **No se puede continuar todavía:** las siguientes filas están en `Activar y cargar` "
+            "pero les falta una **Cédula numérica válida (mín. 5 dígitos)** o el **Nombre Completo**:\n\n"
+            + "\n".join(f"• {txt}" for txt in invalidas_activar)
+        )
+
+    acepta_descartar_ed = True
+    if editadas_en_pendiente:
+        st.warning(
+            f"⚠️ **Atención — posible pérdida de datos:** editaste **{len(editadas_en_pendiente)} fila(s)** "
+            "que **siguen marcadas como `Pendiente`**. Esas filas **no se guardarán** y sus cambios sin marcar "
+            "se perderán al recargar la tabla:"
+        )
+        st.dataframe(pd.DataFrame(editadas_en_pendiente), use_container_width=True, hide_index=True)
+        acepta_descartar_ed = st.checkbox(
+            "Entiendo que las filas con cambios que siguen en 'Pendiente' NO se guardarán.",
+            value=False,
+            key=f"chk_pm_skip_ed_{ctx_key}",
+        )
+
+    b_conf, b_canc = st.columns([1.3, 1])
+    puede_confirmar = (not invalidas_activar) and acepta_descartar_ed
+    if b_conf.button(
+        "✅ Sí, confirmar y procesar",
+        type="primary",
+        use_container_width=True,
+        disabled=not puede_confirmar,
+        key=f"btn_pm_confirm_ok_{ctx_key}",
+    ):
+        cnt_res, cnt_cr, cnt_d, cnt_t_ok, errs, evs = _procesar_lote_pendientes_malla(filas_procesar)
+        if cnt_res > 0 or cnt_d > 0:
+            log_traza_lote(evs)
+            cargar_todo(False)
+            partes_msg = []
+            if cnt_res > 0:
+                partes_msg.append(
+                    f"**{cnt_res}** pendiente(s) resuelto(s) (**{cnt_cr}** nuevo(s) en Personal y **{cnt_t_ok:,}** turnos cargados en la Matriz)"
+                )
+            if cnt_d > 0:
+                partes_msg.append(f"**{cnt_d}** marcado(s) como No aplica / Retirado")
+            msg_final = "✅ " + " | ".join(partes_msg) + "."
+            if errs:
+                msg_final += " ⚠️ Con errores en: " + " | ".join(errs)
+                st.session_state["flash_msg"] = ("warning", msg_final)
+            else:
+                st.session_state["flash_msg"] = ("success", msg_final)
+            st.session_state.pop("confirm_pm_payload", None)
+            st.rerun()
+        else:
+            st.error(" | ".join(errs) if errs else "No se pudo procesar ningún registro. Revisa la conexión con Supabase.")
+
+    if b_canc.button("↩️ Cancelar y revisar", use_container_width=True, key=f"btn_pm_confirm_cancel_{ctx_key}"):
+        st.session_state.pop("confirm_pm_payload", None)
+        st.rerun()
+
+
 def render_aviso_pendientes_malla(rol_actual: str, f_jefe: str = "Todos"):
     """Muestra un aviso compacto en la Matriz cuando hay personas pendientes de la malla inicial."""
     if not st.session_state.get("tabla_pend_malla_ok", False):
@@ -3741,9 +4069,10 @@ def render_aviso_pendientes_malla(rol_actual: str, f_jefe: str = "Todos"):
         det_jefe = ""
         ruta_txt = "**➕ 4. Mi Personal y Clientes → Pendientes de Malla Inicial**"
     st.warning(
-        f"⚠️ Hay **{n_pers} colaborador(es)** (**{n_tur:,} turnos**){det_jefe} de la malla inicial que no aparecen "
-        f"aquí porque faltan en Personal o su cédula no existe en la base. "
-        f"Completa o confirma sus datos en {ruta_txt} para incorporarlos automáticamente con sus turnos."
+        f"⚠️ Hay **{n_pers} colaborador(es)** (**{n_tur:,} turnos**){det_jefe} detectados en la malla de Excel "
+        f"que no aparecen aquí porque aún no han sido creados en la base de datos de Personal "
+        f"(por cédula no registrada o falta de cédula en el Excel). "
+        f"Revísalos en {ruta_txt} para incorporarlos automáticamente con sus turnos."
     )
 
 
@@ -3781,11 +4110,13 @@ def render_bloque_pendientes_malla(contexto_key: str, expanded_default: bool = T
 
     with st.expander(titulo_exp, expanded=(expanded_default and cnt_pend_total > 0)):
         st.caption(
-            "Estas personas de la malla inicial no se muestran en la Matriz porque **no tenían cédula en el Excel** "
-            "o **su cédula no existía en Personal**. Selecciona **Activar y cargar** en la columna *Acción*, verifica o "
-            "completa sus datos (si dejas *Vehículo* o *Vinculación* vacíos se guardarán como **Moto** y **Fijo / Planta**), "
-            "y pulsa **💾 Guardar y Cargar Turnos**. Si alguna persona aparece dos veces por ortografía, ponles la misma cédula "
-            "para unificarlas automáticamente."
+            "Estos colaboradores fueron detectados en la malla de Excel, pero no están creados en la base de datos de Personal "
+            "(por **cédula no registrada** o porque venían **sin cédula en el Excel**). "
+            "Completa o corrige sus datos, cambia la columna **Acción** de *Pendiente* a **Activar y cargar** o **No aplica / Retirado** "
+            "(las filas que sigan en *Pendiente* **no** se procesan), y pulsa **💾 Guardar y Cargar Turnos de Pendientes**. "
+            "Se te pedirá confirmación antes de aplicar cambios. "
+            "Si dejas *Vehículo* o *Vinculación* vacíos se guardarán como **Moto** y **Fijo / Planta**. "
+            "Si una persona aparece repetida por ortografía, ponles la misma cédula para unificarlas."
         )
 
         if rol_actual == "admin_sergem":
@@ -3821,27 +4152,28 @@ def render_bloque_pendientes_malla(contexto_key: str, expanded_default: bool = T
             return
 
         if est_pm != "PENDIENTE":
+            df_hist = df_pm_v.copy()
+            if "tipo_pendiente" in df_hist.columns:
+                df_hist["tipo_pendiente"] = df_hist["tipo_pendiente"].map(
+                    lambda v: MOTIVOS_PENDIENTE_MALLA_LBL.get(v, v)
+                )
             cols_hist = [
                 c for c in [
                     "id", "jefe_zona", "tipo_pendiente", "estado", "cedula_excel", "nombre_excel",
                     "cedula_resuelta", "nombre_resuelto", "ciudades_malla", "turnos_pendientes",
                     "resuelto_por", "resuelto_en", "observacion_resolucion",
                 ]
-                if c in df_pm_v.columns
+                if c in df_hist.columns
             ]
-            st.dataframe(df_pm_v[cols_hist].sort_values(by=["estado", "jefe_zona", "nombre_excel"]), use_container_width=True, hide_index=True)
+            st.dataframe(df_hist[cols_hist].sort_values(by=["estado", "jefe_zona", "nombre_excel"]), use_container_width=True, hide_index=True)
             return
 
         # Vista editable para registros PENDIENTE
         df_pm_src = df_pm_v.sort_values(by=["tipo_pendiente", "jefe_zona", "nombre_excel"]).reset_index(drop=True).copy()
-        mapa_tipo_lbl = {
-            "SIN_CEDULA_EN_PERSONAL": "Sin cédula en Excel",
-            "CEDULA_NO_EN_PERSONAL": "Cédula no en Personal",
-        }
         df_pm_edit = pd.DataFrame({
             "id": df_pm_src["id"].astype(int),
             "accion": "Pendiente",
-            "origen": df_pm_src["tipo_pendiente"].map(lambda v: mapa_tipo_lbl.get(v, v)),
+            "origen": df_pm_src["tipo_pendiente"].map(lambda v: MOTIVOS_PENDIENTE_MALLA_LBL.get(v, v)),
             "cedula_definitiva": df_pm_src["cedula_excel"].apply(_limpiar_txt),
             "nombre_definitivo": df_pm_src["nombre_excel"].apply(_limpiar_txt),
             "ciudad": df_pm_src["ciudad_sugerida"].apply(lambda v: _limpiar_txt(v).upper() or "NACIONAL"),
@@ -3854,7 +4186,7 @@ def render_bloque_pendientes_malla(contexto_key: str, expanded_default: bool = T
             "ciudades_malla": df_pm_src["ciudades_malla"].apply(_limpiar_txt),
             "punto_venta": df_pm_src["punto_venta_sugerido"].apply(_limpiar_txt),
             "rango_fechas": df_pm_src["rango_fechas"].apply(_limpiar_txt),
-            "nota": df_pm_src["observacion_sistema"].apply(_limpiar_txt),
+            "nota": df_pm_src["observacion_sistema"].apply(_formatear_nota_pendiente_malla),
         })
 
         ciudades_opts_pm = sorted(
@@ -3876,9 +4208,15 @@ def render_bloque_pendientes_malla(contexto_key: str, expanded_default: bool = T
                     "Acción",
                     options=["Pendiente", "Activar y cargar", "No aplica / Retirado"],
                     required=True,
+                    help="Cambia de 'Pendiente' a 'Activar y cargar' o 'No aplica / Retirado' para que la fila sea procesada.",
                     width="medium",
                 ),
-                "origen": st.column_config.TextColumn("Motivo", disabled=True, width="medium"),
+                "origen": st.column_config.TextColumn(
+                    "Motivo / Novedad",
+                    disabled=True,
+                    help="Indica por qué el colaborador detectado en la malla de Excel aún no está creado en la base de datos de Personal.",
+                    width="large",
+                ),
                 "cedula_definitiva": st.column_config.TextColumn("Cédula *", width="medium"),
                 "nombre_definitivo": st.column_config.TextColumn("Nombre Completo *", width="large"),
                 "ciudad": st.column_config.SelectboxColumn("Ciudad", options=ciudades_opts_pm, required=False, width="medium"),
@@ -3896,212 +4234,87 @@ def render_bloque_pendientes_malla(contexto_key: str, expanded_default: bool = T
                 "ciudades_malla": st.column_config.TextColumn("Ciudades Malla", disabled=True, width="medium"),
                 "punto_venta": st.column_config.TextColumn("PDV Sugerido", disabled=True, width="medium"),
                 "rango_fechas": st.column_config.TextColumn("Fechas", disabled=True, width="medium"),
-                "nota": st.column_config.TextColumn("Nota", disabled=True, width="large"),
+                "nota": st.column_config.TextColumn("Detalle", disabled=True, width="large"),
             },
             key=f"ed_pend_malla_{contexto_key}_{ed_ver}_{est_pm}_{f_jefe_pm}_{busq_pm}",
         )
 
         if st.button("💾 Guardar y Cargar Turnos de Pendientes", type="primary", key=f"btn_guardar_pm_{contexto_key}"):
-            df_p_cur = st.session_state.get("df_personal", pd.DataFrame())
-            personal_map = {}
-            if not df_p_cur.empty:
-                for _, rp in df_p_cur.iterrows():
-                    ck = _limpiar_txt(rp.get("cedula"))
-                    if ck:
-                        personal_map[ck] = dict(rp)
-
             src_map = {int(rs["id"]): rs for _, rs in df_pm_src.iterrows()}
-            actor_nom = _limpiar_txt(st.session_state.auth.get("nombre")) or "Sistema"
-            ahora_iso = ahora_co().isoformat()
+            orig_edit_map = {int(ro["id"]): ro for _, ro in df_pm_edit.iterrows()}
+            cols_cmp_pm = [
+                ("cedula_definitiva", "Cédula"),
+                ("nombre_definitivo", "Nombre"),
+                ("ciudad", "Ciudad"),
+                ("vehiculo", "Vehículo"),
+                ("celular", "Celular"),
+                ("placa", "Placa"),
+                ("vinculacion", "Vinculación"),
+                ("cenco_base", "CENCO Base"),
+            ]
 
-            cnt_resueltos = 0
-            cnt_creados = 0
-            cnt_descartados = 0
-            cnt_turnos_ok = 0
-            errores_pm = []
-            eventos_pm = []
+            filas_procesar = []
+            editadas_en_pendiente = []
+            invalidas_activar = []
+            total_en_pendiente = 0
 
             for _, rn in ed_pm.iterrows():
-                acc = _limpiar_txt(rn.get("accion"))
-                if acc not in ("Activar y cargar", "No aplica / Retirado"):
-                    continue
-
                 pid = int(rn["id"])
                 r_orig = src_map.get(pid)
-                if r_orig is None:
+                ro_ed = orig_edit_map.get(pid)
+                if r_orig is None or ro_ed is None:
                     continue
 
-                nom_raw_orig = _limpiar_txt(r_orig.get("nombre_excel"))
+                acc = _limpiar_txt(rn.get("accion")) or "Pendiente"
+                if acc not in ("Activar y cargar", "No aplica / Retirado"):
+                    total_en_pendiente += 1
+                    campos_editados = [
+                        lbl_c
+                        for col_c, lbl_c in cols_cmp_pm
+                        if _normalizar_campo_pendiente(col_c, rn.get(col_c)) != _normalizar_campo_pendiente(col_c, ro_ed.get(col_c))
+                    ]
+                    if campos_editados:
+                        editadas_en_pendiente.append({
+                            "#": pid,
+                            "Nombre": _normalizar_campo_pendiente("nombre_definitivo", rn.get("nombre_definitivo")) or _limpiar_txt(r_orig.get("nombre_excel")),
+                            "Cédula": _normalizar_campo_pendiente("cedula_definitiva", rn.get("cedula_definitiva")) or "(vacía)",
+                            "Campos editados": ", ".join(campos_editados),
+                        })
+                    continue
+
+                ced_ok = _normalizar_campo_pendiente("cedula_definitiva", rn.get("cedula_definitiva"))
+                nom_ok = _normalizar_campo_pendiente("nombre_definitivo", rn.get("nombre_definitivo"))
                 ciu_orig = _limpiar_txt(r_orig.get("ciudad_sugerida")).upper() or "NACIONAL"
-
-                if acc == "No aplica / Retirado":
-                    ok_d, err_d = actualizar_pendiente_malla_sb(pid, {
-                        "estado": "DESCARTADO",
-                        "resuelto_por": actor_nom,
-                        "resuelto_en": ahora_iso,
-                        "observacion_resolucion": "Marcado como No aplica / Retirado desde la app.",
-                    })
-                    if ok_d:
-                        cnt_descartados += 1
-                        eventos_pm.append({
-                            "modulo": "Personal",
-                            "accion": "DESCARTAR_PENDIENTE_MALLA",
-                            "tabla_afectada": "malla_pendientes_personal",
-                            "registro_id": str(pid),
-                            "ciudad": ciu_orig,
-                            "descripcion": f"Descartó pendiente de malla #{pid} ({nom_raw_orig} — {ciu_orig}) como No aplica / Retirado",
-                            "detalle_anterior": {"nombre_excel": nom_raw_orig, "cedula_excel": _limpiar_txt(r_orig.get("cedula_excel"))},
-                            "detalle_nuevo": {"estado": "DESCARTADO"},
-                        })
-                    else:
-                        errores_pm.append(f"#{pid} ({nom_raw_orig}): {err_d}")
-                    continue
-
-                ced_ok = "".join(ch for ch in _limpiar_txt(rn.get("cedula_definitiva")) if ch.isdigit())
-                nom_ok = " ".join(_limpiar_txt(rn.get("nombre_definitivo")).upper().split())
-                ciu_ok = _limpiar_txt(rn.get("ciudad")).upper() or ciu_orig
-                veh_ok = _limpiar_txt(rn.get("vehiculo")) or "Moto"
-                cel_ok = "".join(ch for ch in _limpiar_txt(rn.get("celular")) if ch.isdigit())
-                pla_ok = "".join(ch for ch in _limpiar_txt(rn.get("placa")).upper() if ch.isalnum())
-                vinc_ok = _limpiar_txt(rn.get("vinculacion")) or "Fijo / Planta"
-                cc_ok = _limpiar_txt(rn.get("cenco_base")).upper()
-
-                if not ced_ok or len(ced_ok) < 5 or not nom_ok:
-                    errores_pm.append(f"#{pid} ({nom_raw_orig}): debes ingresar una Cédula numérica (mín. 5 dígitos) y un Nombre Completo válido.")
-                    continue
-
-                creado_nuevo = False
-                if ced_ok not in personal_map:
-                    pin_ok = ced_ok[-4:].zfill(4)
-                    fila_p = {
-                        "cedula": ced_ok,
-                        "pin": pin_ok,
-                        "nombre_completo": nom_ok,
-                        "celular": cel_ok or None,
-                        "placa": pla_ok or None,
-                        "vehiculo": veh_ok,
-                        "vinculacion": vinc_ok,
-                        "ciudad": ciu_ok,
-                        "cenco_base": cc_ok or None,
-                        "estado": "Activo",
-                        "fecha_ingreso": hoy_co().strftime("%Y-%m-%d"),
-                    }
-                    ok_p, err_p = insertar_sb("personal", fila_p)
-                    if not ok_p:
-                        errores_pm.append(f"#{pid} ({nom_ok} / {ced_ok}): error creando en personal → {err_p}")
-                        continue
-                    personal_map[ced_ok] = dict(fila_p)
-                    creado_nuevo = True
-                    cnt_creados += 1
-                    nom_malla = nom_ok
-                    eventos_pm.append({
-                        "modulo": "Personal",
-                        "accion": "CREAR_PERSONAL",
-                        "tabla_afectada": "personal",
-                        "registro_id": ced_ok,
-                        "ciudad": ciu_ok,
-                        "descripcion": f"Creó colaborador {nom_ok} ({ced_ok}) desde Pendientes de Malla Inicial | Vehículo: {veh_ok} | CENCO: {cc_ok or 'Supernumerario'}",
-                        "detalle_nuevo": {k: v for k, v in fila_p.items() if k != "pin"},
-                    })
-                else:
-                    reg_ex = personal_map[ced_ok]
-                    nom_malla = _limpiar_txt(reg_ex.get("nombre_completo")) or nom_ok
-                    campos_comp = {}
-                    if cel_ok and not _limpiar_txt(reg_ex.get("celular")):
-                        campos_comp["celular"] = cel_ok
-                    if pla_ok and not _limpiar_txt(reg_ex.get("placa")):
-                        campos_comp["placa"] = pla_ok
-                    if cc_ok and not _limpiar_txt(reg_ex.get("cenco_base")):
-                        campos_comp["cenco_base"] = cc_ok
-                    if campos_comp:
-                        ok_u, _ = actualizar_personal_sb(ced_ok, campos_comp)
-                        if ok_u:
-                            reg_ex.update(campos_comp)
-
-                ok_t, turnos_rows, err_t = leer_turnos_pendientes_sb(pid)
-                if not ok_t:
-                    errores_pm.append(f"#{pid} ({nom_malla}): error leyendo turnos pendientes → {err_t}")
-                    continue
-
-                if turnos_rows:
-                    filas_malla = []
-                    for tr in turnos_rows:
-                        ciu_tr = _limpiar_txt(tr.get("ciudad")).upper() or ciu_ok
-                        filas_malla.append({
-                            "fecha": str(tr.get("fecha"))[:10],
-                            "cedula": ced_ok,
-                            "mensajero": nom_malla,
-                            "empresa_cliente": _limpiar_txt(tr.get("empresa_cliente")) or "Grupo Éxito",
-                            "cenco": _limpiar_txt(tr.get("cenco")) or cc_ok,
-                            "punto_venta": _limpiar_txt(tr.get("punto_venta")) or ciu_tr,
-                            "ciudad": ciu_tr,
-                            "bloque": int(tr.get("bloque") or 1),
-                            "hora_prog_inicio": _limpiar_time_sql(tr.get("hora_prog_inicio")) if tr.get("hora_prog_inicio") else None,
-                            "hora_prog_fin": _limpiar_time_sql(tr.get("hora_prog_fin")) if tr.get("hora_prog_fin") else None,
-                            "tipo_novedad": _limpiar_txt(tr.get("tipo_novedad")).upper() or "TURNO",
-                            "jefe_zona_carga": _limpiar_txt(tr.get("jefe_zona_carga")) or actor_nom,
-                            "observacion_malla": _limpiar_txt(tr.get("observacion_malla")),
-                        })
-                    ok_m, err_m = upsert_sb("malla_programacion", filas_malla, on_conflict="fecha,cedula,bloque")
-                    if not ok_m:
-                        errores_pm.append(f"#{pid} ({nom_malla} / {ced_ok}): error cargando turnos en malla → {err_m}")
-                        continue
-                    n_tur_carg = len(filas_malla)
-                else:
-                    n_tur_carg = 0
-
-                obs_res = (
-                    f"{'Creado en personal' if creado_nuevo else 'Vinculado a personal existente'} + {n_tur_carg} turno(s) cargado(s)."
-                )
-                ok_r, err_r = actualizar_pendiente_malla_sb(pid, {
-                    "estado": "RESUELTO",
-                    "cedula_resuelta": ced_ok,
-                    "nombre_resuelto": nom_malla,
-                    "resuelto_por": actor_nom,
-                    "resuelto_en": ahora_iso,
-                    "observacion_resolucion": obs_res,
-                })
-                if ok_r:
-                    cnt_resueltos += 1
-                    cnt_turnos_ok += n_tur_carg
-                    eventos_pm.append({
-                        "modulo": "Malla de Turnos",
-                        "accion": "RESOLVER_PENDIENTE_MALLA",
-                        "tabla_afectada": "malla_pendientes_personal",
-                        "registro_id": str(pid),
-                        "ciudad": ciu_ok,
-                        "descripcion": f"Resolvió pendiente #{pid} → {nom_malla} ({ced_ok}) | {obs_res}",
-                        "detalle_anterior": {
-                            "nombre_excel": nom_raw_orig,
-                            "cedula_excel": _limpiar_txt(r_orig.get("cedula_excel")),
-                        },
-                        "detalle_nuevo": {
-                            "cedula_resuelta": ced_ok,
-                            "nombre_resuelto": nom_malla,
-                            "turnos_cargados": n_tur_carg,
-                            "creado_en_personal": creado_nuevo,
-                        },
-                    })
-                else:
-                    errores_pm.append(f"#{pid} ({nom_malla}): turnos cargados pero falló marcar como RESUELTO → {err_r}")
-
-            if errores_pm:
-                st.error(" | ".join(errores_pm))
-            if cnt_resueltos > 0 or cnt_descartados > 0:
-                log_traza_lote(eventos_pm)
-                cargar_todo(False)
-                partes_msg = []
-                if cnt_resueltos > 0:
-                    partes_msg.append(
-                        f"**{cnt_resueltos}** pendiente(s) resuelto(s) (**{cnt_creados}** nuevo(s) en Personal y **{cnt_turnos_ok:,}** turnos cargados en la Matriz)"
+                item = {
+                    "id": pid,
+                    "accion": acc,
+                    "nombre_excel_orig": _limpiar_txt(r_orig.get("nombre_excel")),
+                    "cedula_excel_orig": _limpiar_txt(r_orig.get("cedula_excel")),
+                    "ciudad_orig": ciu_orig,
+                    "cedula_definitiva": ced_ok,
+                    "nombre_definitivo": nom_ok,
+                    "ciudad": _normalizar_campo_pendiente("ciudad", rn.get("ciudad")) or ciu_orig,
+                    "vehiculo": _normalizar_campo_pendiente("vehiculo", rn.get("vehiculo")),
+                    "celular": _normalizar_campo_pendiente("celular", rn.get("celular")),
+                    "placa": _normalizar_campo_pendiente("placa", rn.get("placa")),
+                    "vinculacion": _normalizar_campo_pendiente("vinculacion", rn.get("vinculacion")),
+                    "cenco_base": _normalizar_campo_pendiente("cenco_base", rn.get("cenco_base")),
+                    "turnos": int(r_orig.get("turnos_pendientes") or 0),
+                }
+                filas_procesar.append(item)
+                if acc == "Activar y cargar" and (not ced_ok or len(ced_ok) < 5 or not nom_ok):
+                    invalidas_activar.append(
+                        f"#{pid} ({item['nombre_excel_orig']}): cédula='{ced_ok or 'vacía'}', nombre='{nom_ok or 'vacío'}'"
                     )
-                if cnt_descartados > 0:
-                    partes_msg.append(f"**{cnt_descartados}** marcado(s) como No aplica / Retirado")
-                st.session_state["flash_msg"] = ("success", "✅ " + " | ".join(partes_msg) + ".")
-                st.rerun()
-            elif not errores_pm:
-                st.info("No marcaste ninguna fila para procesar. Cambia la columna *Acción* a **Activar y cargar** o **No aplica / Retirado**.")
 
+            st.session_state["confirm_pm_payload"] = {
+                "contexto_key": contexto_key,
+                "filas_procesar": filas_procesar,
+                "editadas_en_pendiente": editadas_en_pendiente,
+                "invalidas_activar": invalidas_activar,
+                "total_en_pendiente": total_en_pendiente,
+            }
+            dialogo_confirmar_pendientes_malla()
 
 def render_tab_altas_zona():
     """Módulo operativo simple para que los Jefes de Zona gestionen ingresos, retiros, reingresos y clientes de su regional."""
