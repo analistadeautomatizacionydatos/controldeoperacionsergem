@@ -204,134 +204,209 @@ def _es_alias_jefe_base(usr_l: str, nom_norm: str) -> str | None:
     return None
 
 
-def _canonizar_jefe_zona(val) -> str:
+def _resolver_nombre_jefe_rapido(val, canon_map: dict[str, str]) -> str:
     txt = " ".join(_limpiar_txt(val).split())
     if not txt:
         return ""
     norm = _normalizar_ciudad(txt)
     if norm == "SIN ASIGNAR":
         return "Sin asignar"
-    for j_base in ZONAS_JEFE_ZONA.keys():
-        if _normalizar_ciudad(j_base) == norm:
-            return j_base
+    if norm in canon_map:
+        return canon_map[norm]
     alias = _es_alias_jefe_base("", norm)
     if alias:
         return alias
-    df_u = st.session_state.get("df_usuarios", pd.DataFrame())
-    if df_u is not None and not df_u.empty and "nombre_mostrar" in df_u.columns and "rol" in df_u.columns:
-        df_jz = df_u[df_u["rol"].apply(lambda x: _limpiar_txt(x).lower()) == "jefe_zona"]
-        for _, ru in df_jz.iterrows():
-            nm = " ".join(_limpiar_txt(ru.get("nombre_mostrar")).split())
-            if nm and _normalizar_ciudad(nm) == norm:
-                return nm
-    df_zc = st.session_state.get("df_zonas_ciudades", pd.DataFrame())
-    if df_zc is not None and not df_zc.empty and "jefe_zona" in df_zc.columns:
-        for jv in df_zc["jefe_zona"].dropna().astype(str).tolist():
-            jc = " ".join(_limpiar_txt(jv).split())
-            if jc and _normalizar_ciudad(jc) == norm:
-                return jc
     return txt
 
 
-def obtener_lista_jefes_zona() -> list[str]:
-    """Lista dinámica de Jefes de Zona: base + usuarios activos con rol jefe_zona + zonas_ciudades."""
-    canon = {_normalizar_ciudad(j): j for j in ZONAS_JEFE_ZONA.keys()}
+def _construir_indice_zonas() -> dict:
+    """
+    Construye una sola vez por recarga/estado un índice O(1) en memoria para:
+      - lista de jefes de zona
+      - mapa {jefe_canon: set(ciudad_norm)}
+      - mapa {ciudad_norm: jefe_canon}
+      - mapa {cedula: jefe_canon} (overrides explícitos de personal.jefe_zona)
+    Evita escaneos repetidos O(N*M) dentro de df.apply() y mantiene Streamlit ágil.
+    """
+    df_u = st.session_state.get("df_usuarios")
+    df_zc = st.session_state.get("df_zonas_ciudades")
+    df_p = st.session_state.get("df_personal")
+    tabla_z_ok = bool(st.session_state.get("tabla_zonas_ok", False))
+    ed_ver = st.session_state.get("ed_ver", 0)
 
-    df_u = st.session_state.get("df_usuarios", pd.DataFrame())
-    if df_u is not None and not df_u.empty and "rol" in df_u.columns:
-        df_jz = df_u[df_u["rol"].apply(lambda x: _limpiar_txt(x).lower()) == "jefe_zona"]
-        if "estado" in df_jz.columns:
-            df_jz = df_jz[df_jz["estado"].apply(lambda x: _limpiar_txt(x).lower()) == "activo"]
-        for _, ru in df_jz.iterrows():
-            usr_l = _normalizar_ciudad(ru.get("usuario")).lower()
-            nom_raw = " ".join(_limpiar_txt(ru.get("nombre_mostrar")).split())
+    cache_key = (
+        ed_ver,
+        tabla_z_ok,
+        id(df_u), 0 if df_u is None else len(df_u),
+        id(df_zc), 0 if df_zc is None else len(df_zc),
+        id(df_p), 0 if df_p is None else len(df_p),
+    )
+    cached = st.session_state.get("_zonas_idx_cache")
+    if cached is not None and cached.get("key") == cache_key:
+        return cached
+
+    canon_map: dict[str, str] = {_normalizar_ciudad(j): j for j in ZONAS_JEFE_ZONA.keys()}
+
+    # 1) Usuarios activos con rol jefe_zona
+    if df_u is not None and not df_u.empty and "rol" in df_u.columns and "nombre_mostrar" in df_u.columns:
+        roles_l = df_u["rol"].tolist()
+        noms_l = df_u["nombre_mostrar"].tolist()
+        usrs_l = df_u["usuario"].tolist() if "usuario" in df_u.columns else [""] * len(df_u)
+        ests_l = df_u["estado"].tolist() if "estado" in df_u.columns else ["Activo"] * len(df_u)
+        for rol_v, nom_v, usr_v, est_v in zip(roles_l, noms_l, usrs_l, ests_l):
+            if _limpiar_txt(rol_v).lower() != "jefe_zona":
+                continue
+            if _limpiar_txt(est_v).lower() != "activo":
+                continue
+            usr_l = _normalizar_ciudad(usr_v).lower()
+            if any(k in usr_l for k in SUBZONAS_ALIAS.keys()):
+                continue
+            nom_raw = " ".join(_limpiar_txt(nom_v).split())
             nom_norm = _normalizar_ciudad(nom_raw)
-            if not nom_norm or any(k in usr_l for k in SUBZONAS_ALIAS.keys()):
+            if not nom_norm:
                 continue
             alias = _es_alias_jefe_base(usr_l, nom_norm)
             if alias:
-                canon.setdefault(_normalizar_ciudad(alias), alias)
+                canon_map.setdefault(_normalizar_ciudad(alias), alias)
                 continue
-            if nom_norm != "SIN ASIGNAR" and nom_norm not in canon:
-                canon[nom_norm] = nom_raw
+            if nom_norm != "SIN ASIGNAR" and nom_norm not in canon_map:
+                canon_map[nom_norm] = nom_raw
 
-    df_zc = st.session_state.get("df_zonas_ciudades", pd.DataFrame())
-    if df_zc is not None and not df_zc.empty and "jefe_zona" in df_zc.columns:
-        for j_val in df_zc["jefe_zona"].dropna().astype(str).tolist():
-            j_c = _canonizar_jefe_zona(j_val)
-            j_n = _normalizar_ciudad(j_c)
-            if j_n and j_n != "SIN ASIGNAR" and j_n not in canon:
-                canon[j_n] = j_c
+    # 2) Pre-registrar nombres de zonas_ciudades y personal.jefe_zona (una sola pasada)
+    zc_pares: list[tuple[str, str]] = []
+    if tabla_z_ok and df_zc is not None and not df_zc.empty and "jefe_zona" in df_zc.columns:
+        col_cn = df_zc["ciudad_norm"] if "ciudad_norm" in df_zc.columns else df_zc.get("ciudad_nombre", pd.Series([""] * len(df_zc)))
+        for cn_v, j_v in zip(col_cn.tolist(), df_zc["jefe_zona"].tolist()):
+            cn = _normalizar_ciudad(cn_v)
+            jc = _resolver_nombre_jefe_rapido(j_v, canon_map)
+            if not jc or jc == "Sin asignar":
+                continue
+            jn = _normalizar_ciudad(jc)
+            if jn not in canon_map:
+                canon_map[jn] = jc
+            jc = canon_map[jn]
+            if cn:
+                zc_pares.append((cn, jc))
 
-    df_p = st.session_state.get("df_personal", pd.DataFrame())
-    if df_p is not None and not df_p.empty and "jefe_zona" in df_p.columns:
-        for j_val in df_p["jefe_zona"].dropna().astype(str).tolist():
-            j_c = _canonizar_jefe_zona(j_val)
-            j_n = _normalizar_ciudad(j_c)
-            if j_n and j_n != "SIN ASIGNAR" and j_n not in canon:
-                canon[j_n] = j_c
+    override_cedula: dict[str, str] = {}
+    if df_p is not None and not df_p.empty and "jefe_zona" in df_p.columns and "cedula" in df_p.columns:
+        for ced_v, j_v in zip(df_p["cedula"].tolist(), df_p["jefe_zona"].tolist()):
+            jc = _resolver_nombre_jefe_rapido(j_v, canon_map)
+            if not jc or jc == "Sin asignar":
+                continue
+            jn = _normalizar_ciudad(jc)
+            if jn not in canon_map:
+                canon_map[jn] = jc
+            jc = canon_map[jn]
+            ck = _limpiar_txt(ced_v)
+            if ck:
+                override_cedula[ck] = jc
 
-    return list(canon.values())
+    # 3) Construir mapa zonas_dict y diccionario inverso ciudad_norm -> jefe_canon (O(1))
+    jefes_lista = list(canon_map.values())
+    zonas_dict: dict[str, set[str]] = {j: set() for j in jefes_lista}
+    ciudad_a_jefe: dict[str, str] = {}
+
+    if tabla_z_ok and df_zc is not None and not df_zc.empty:
+        for cn, jc in zc_pares:
+            zonas_dict.setdefault(jc, set()).add(cn)
+            if cn not in ciudad_a_jefe:
+                ciudad_a_jefe[cn] = jc
+    else:
+        for j, cs in ZONAS_JEFE_ZONA.items():
+            for c in cs:
+                cn = _normalizar_ciudad(c)
+                zonas_dict.setdefault(j, set()).add(cn)
+                if cn not in ciudad_a_jefe:
+                    ciudad_a_jefe[cn] = j
+
+    idx_obj = {
+        "key": cache_key,
+        "canon_map": canon_map,
+        "jefes_lista": jefes_lista,
+        "zonas_dict": zonas_dict,
+        "ciudad_a_jefe": ciudad_a_jefe,
+        "override_cedula": override_cedula,
+    }
+    st.session_state["_zonas_idx_cache"] = idx_obj
+    return idx_obj
+
+
+def _canonizar_jefe_zona(val) -> str:
+    idx = _construir_indice_zonas()
+    return _resolver_nombre_jefe_rapido(val, idx["canon_map"])
+
+
+def obtener_lista_jefes_zona() -> list[str]:
+    """Lista dinámica de Jefes de Zona (cacheadas en memoria O(1))."""
+    return list(_construir_indice_zonas()["jefes_lista"])
 
 
 def obtener_zonas_dict() -> dict[str, set[str]]:
-    """Mapa dinámico {jefe_zona: {ciudades_normalizadas}}. Usa Supabase si zonas_ciudades existe y tiene filas."""
-    df_zc = st.session_state.get("df_zonas_ciudades", pd.DataFrame())
-    if st.session_state.get("tabla_zonas_ok", False) and df_zc is not None and not df_zc.empty:
-        mapa: dict[str, set[str]] = {}
-        for _, rz in df_zc.iterrows():
-            cn = _normalizar_ciudad(rz.get("ciudad_norm") or rz.get("ciudad_nombre"))
-            j_c = _canonizar_jefe_zona(rz.get("jefe_zona"))
-            if not cn or not j_c or j_c == "Sin asignar":
-                continue
-            mapa.setdefault(j_c, set()).add(cn)
-        for j_act in obtener_lista_jefes_zona():
-            mapa.setdefault(j_act, set())
-        return mapa
-
-    mapa_base = {j: {_normalizar_ciudad(c) for c in cs} for j, cs in ZONAS_JEFE_ZONA.items()}
-    for j_act in obtener_lista_jefes_zona():
-        mapa_base.setdefault(j_act, set())
-    return mapa_base
+    """Mapa dinámico {jefe_zona: {ciudades_normalizadas}} (cacheado en memoria O(1))."""
+    return _construir_indice_zonas()["zonas_dict"]
 
 
 def _obtener_mapa_override_jefe_personal() -> dict[str, str]:
-    """Devuelve {cedula: jefe_zona_canon} para colaboradores con jefe_zona asignado explícitamente en personal."""
-    df_p = st.session_state.get("df_personal", pd.DataFrame())
-    if df_p is None or df_p.empty or "jefe_zona" not in df_p.columns or "cedula" not in df_p.columns:
-        return {}
-    ov: dict[str, str] = {}
-    for _, rp in df_p.iterrows():
-        jv = _canonizar_jefe_zona(rp.get("jefe_zona"))
-        if jv and jv != "Sin asignar":
-            ck = _limpiar_txt(rp.get("cedula"))
-            if ck:
-                ov[ck] = jv
-    return ov
+    """Devuelve {cedula: jefe_zona_canon} para colaboradores con override directo (cacheado O(1))."""
+    return _construir_indice_zonas()["override_cedula"]
 
 
 def resolver_jefe_zona_por_ciudad(ciudad_val) -> str:
     c_norm = _normalizar_ciudad(ciudad_val)
     if not c_norm:
         return "Sin asignar"
-    for jefe, ciudades in obtener_zonas_dict().items():
-        if c_norm in ciudades:
-            return jefe
-    return "Sin asignar"
+    return _construir_indice_zonas()["ciudad_a_jefe"].get(c_norm, "Sin asignar")
 
 
 def resolver_jefe_colaborador(ciudad_val, jefe_override=None, cedula: str | None = None) -> str:
-    """Prioriza asignación directa en personal.jefe_zona; si está vacía, resuelve por ciudad en zonas_ciudades."""
-    ov = _canonizar_jefe_zona(jefe_override)
-    if ov and ov != "Sin asignar":
-        return ov
+    """Resolución O(1): prioriza override explícito en personal.jefe_zona; si no, usa zonas_ciudades."""
+    idx = _construir_indice_zonas()
+    if jefe_override is not None:
+        ov = _resolver_nombre_jefe_rapido(jefe_override, idx["canon_map"])
+        if ov and ov != "Sin asignar":
+            return ov
     if cedula is not None:
         ck = _limpiar_txt(cedula)
         if ck:
-            ov_map = _obtener_mapa_override_jefe_personal().get(ck)
-            if ov_map:
-                return ov_map
-    return resolver_jefe_zona_por_ciudad(ciudad_val)
+            ov_ced = idx["override_cedula"].get(ck)
+            if ov_ced:
+                return ov_ced
+    c_norm = _normalizar_ciudad(ciudad_val)
+    if not c_norm:
+        return "Sin asignar"
+    return idx["ciudad_a_jefe"].get(c_norm, "Sin asignar")
+
+
+def _serie_jefe_df(df: pd.DataFrame, col_ciudad: str = "ciudad", usar_col_override: bool = False) -> pd.Series:
+    """Calcula rápidamente la columna jefe_zona para todo un DataFrame en una sola pasada O(N)."""
+    if df is None or df.empty:
+        return pd.Series([], dtype=str, index=df.index if df is not None else None)
+    idx = _construir_indice_zonas()
+    c_map = idx["ciudad_a_jefe"]
+    ov_map = idx["override_cedula"]
+    canon_map = idx["canon_map"]
+
+    ciudades_l = df[col_ciudad].tolist() if col_ciudad in df.columns else [""] * len(df)
+    ceds_l = df["cedula"].tolist() if "cedula" in df.columns else None
+    ovs_l = df["jefe_zona"].tolist() if (usar_col_override and "jefe_zona" in df.columns) else None
+
+    out_vals = []
+    for i, ciu_v in enumerate(ciudades_l):
+        res = ""
+        if ovs_l is not None:
+            cand = _resolver_nombre_jefe_rapido(ovs_l[i], canon_map)
+            if cand and cand != "Sin asignar":
+                res = cand
+        if not res and ceds_l is not None:
+            ck = _limpiar_txt(ceds_l[i])
+            if ck and ck in ov_map:
+                res = ov_map[ck]
+        if not res:
+            cn = _normalizar_ciudad(ciu_v)
+            res = c_map.get(cn, "Sin asignar") if cn else "Sin asignar"
+        out_vals.append(res)
+    return pd.Series(out_vals, index=df.index, dtype=object)
 
 
 def resolver_jefe_usuario_actual() -> str | None:
@@ -350,20 +425,20 @@ def resolver_jefe_usuario_actual() -> str | None:
     alias = _es_alias_jefe_base(usr_l, nombre_norm)
     if alias:
         return alias
-    for k in ("john", "pulido"):
-        if k in ciu_asig_norm and "pulido" in ciu_asig_norm:
-            return "John Pulido"
+    if "john" in ciu_asig_norm and "pulido" in ciu_asig_norm:
+        return "John Pulido"
     if "julieth" in ciu_asig_norm or "hernandez" in ciu_asig_norm:
         return "Julieth Hernández"
     if ciu_asig_norm in ("medellin", "antioquia", "jahn lukas"):
         return "Jahn Lukas"
 
-    for j_lbl in obtener_lista_jefes_zona():
-        j_n = _normalizar_ciudad(j_lbl)
-        if nombre_norm and nombre_norm == j_n:
-            return j_lbl
-        if usr_l and usr_l.replace(".", " ") == j_n.lower():
-            return j_lbl
+    canon_map = _construir_indice_zonas()["canon_map"]
+    if nombre_norm and nombre_norm in canon_map:
+        return canon_map[nombre_norm]
+    if usr_l:
+        usr_norm = _normalizar_ciudad(usr_l.replace(".", " "))
+        if usr_norm in canon_map:
+            return canon_map[usr_norm]
     return nombre_raw or None
 
 
@@ -410,7 +485,7 @@ def obtener_ciudades_permitidas_usuario() -> set[str] | None:
 
 
 def filtrar_df_por_alcance_usuario(df: pd.DataFrame, col_ciudad: str = "ciudad", col_cenco: str | None = "cenco") -> pd.DataFrame:
-    """Aplica el aislamiento estricto por Jefe de Zona / Ciudad / CENCO según el rol autenticado."""
+    """Aplica el aislamiento estricto por Jefe de Zona / Ciudad / CENCO según el rol autenticado (O(N) rápido)."""
     if df is None or df.empty:
         return pd.DataFrame() if df is None else df.copy()
 
@@ -419,48 +494,42 @@ def filtrar_df_por_alcance_usuario(df: pd.DataFrame, col_ciudad: str = "ciudad",
     if rol == "admin_sergem":
         return df.copy()
 
-    out = df.copy()
     cenco_usr = _limpiar_txt(auth.get("cenco"))
-    if col_cenco and col_cenco in out.columns and cenco_usr and cenco_usr.lower() != "todos":
+    if col_cenco and col_cenco in df.columns and cenco_usr and cenco_usr.lower() != "todos":
         cencos_perm = {_limpiar_txt(x) for x in cenco_usr.split(",") if _limpiar_txt(x)}
-        return out[out[col_cenco].apply(_limpiar_txt).isin(cencos_perm)].copy()
+        mask = [_limpiar_txt(v) in cencos_perm for v in df[col_cenco].tolist()]
+        return df[mask].copy()
 
     ciudades_perm = obtener_ciudades_permitidas_usuario()
     if ciudades_perm is not None:
         jefe_canon = resolver_jefe_usuario_actual()
-        ov_map = _obtener_mapa_override_jefe_personal() if (jefe_canon and "cedula" in out.columns) else {}
-        if jefe_canon and ov_map and "cedula" in out.columns:
+        ov_map = _construir_indice_zonas()["override_cedula"] if (jefe_canon and "cedula" in df.columns) else {}
+        if jefe_canon and ov_map and "cedula" in df.columns:
             jefe_canon_norm = _normalizar_ciudad(jefe_canon)
+            ceds_l = df["cedula"].tolist()
+            cius_l = df[col_ciudad].tolist() if col_ciudad in df.columns else [""] * len(df)
+            mask = []
+            for ced_v, ciu_v in zip(ceds_l, cius_l):
+                ck = _limpiar_txt(ced_v)
+                if ck in ov_map:
+                    mask.append(_normalizar_ciudad(ov_map[ck]) == jefe_canon_norm)
+                else:
+                    mask.append(_normalizar_ciudad(ciu_v) in ciudades_perm)
+            return df[mask].copy()
+        if col_ciudad in df.columns:
+            mask = [_normalizar_ciudad(v) in ciudades_perm for v in df[col_ciudad].tolist()]
+            return df[mask].copy()
 
-            def _fila_visible(row) -> bool:
-                ced_k = _limpiar_txt(row.get("cedula"))
-                if ced_k in ov_map:
-                    return _normalizar_ciudad(ov_map[ced_k]) == jefe_canon_norm
-                if col_ciudad in out.columns:
-                    return _normalizar_ciudad(row.get(col_ciudad)) in ciudades_perm
-                return False
-
-            return out[out.apply(_fila_visible, axis=1)].copy()
-        if col_ciudad in out.columns:
-            return out[out[col_ciudad].apply(_normalizar_ciudad).isin(ciudades_perm)].copy()
-
-    return out
+    return df.copy()
 
 
 def filtrar_df_por_jefe_sel(df: pd.DataFrame, f_jefe: str, col_ciudad: str = "ciudad") -> pd.DataFrame:
     if df is None or df.empty or not f_jefe or f_jefe == "Todos":
         return pd.DataFrame() if df is None else df.copy()
     target_norm = _normalizar_ciudad(f_jefe)
-    ov_map = _obtener_mapa_override_jefe_personal() if "cedula" in df.columns else {}
-    if "cedula" in df.columns and ov_map:
-        def _match_jefe(row) -> bool:
-            ciu_v = row.get(col_ciudad) if col_ciudad in df.columns else ""
-            j_res = resolver_jefe_colaborador(ciu_v, cedula=row.get("cedula"))
-            return _normalizar_ciudad(j_res) == target_norm
-        return df[df.apply(_match_jefe, axis=1)].copy()
-    if col_ciudad not in df.columns:
-        return df.copy()
-    return df[df[col_ciudad].apply(lambda c: _normalizar_ciudad(resolver_jefe_zona_por_ciudad(c)) == target_norm)].copy()
+    series_j = _serie_jefe_df(df, col_ciudad=col_ciudad, usar_col_override=False)
+    mask = [_normalizar_ciudad(j) == target_norm for j in series_j.tolist()]
+    return df[mask].copy()
 
 
 def _obtener_todas_ciudades_catalogo() -> list[str]:
@@ -471,9 +540,9 @@ def _obtener_todas_ciudades_catalogo() -> list[str]:
         ciudades_set.update(_normalizar_ciudad(c) for c in cs if _limpiar_txt(c))
     ciudades_set.add("IBAGUE")
     for k_df in ("df_personal", "df_cencos", "df_malla"):
-        df_tmp = st.session_state.get(k_df, pd.DataFrame())
+        df_tmp = st.session_state.get(k_df)
         if df_tmp is not None and not df_tmp.empty and "ciudad" in df_tmp.columns:
-            ciudades_set.update(_normalizar_ciudad(c) for c in df_tmp["ciudad"].dropna().tolist() if _limpiar_txt(c))
+            ciudades_set.update(_normalizar_ciudad(c) for c in df_tmp["ciudad"].dropna().unique().tolist() if _limpiar_txt(c))
     return sorted(c for c in ciudades_set if c)
 
 
@@ -1155,6 +1224,7 @@ def cargar_todo(mostrar_toast: bool = False):
     st.session_state.db_conectada = len(errores) == 0
     st.session_state.db_error = " | ".join(errores)
     st.session_state.ultima_sincro = ahora_co().strftime("%I:%M:%S %p")
+    st.session_state.pop("_zonas_idx_cache", None)
     st.session_state.ed_ver = st.session_state.get("ed_ver", 0) + 1
     if mostrar_toast and st.session_state.db_conectada:
         st.toast("Datos sincronizados con Supabase.", icon="☁️")
@@ -1603,6 +1673,8 @@ def construir_comparativo_prog_vs_real(
             k = (str(rr["fecha"])[:10], _limpiar_txt(rr["cedula"]))
             mapa_reg.setdefault(k, rr)
 
+    _idx_z_cmp = _construir_indice_zonas()
+    _ov_cmp, _cm_cmp = _idx_z_cmp["override_cedula"], _idx_z_cmp["ciudad_a_jefe"]
     filas = []
     for _, rm in dm.iterrows():
         f_s = rm["fecha"]
@@ -1636,7 +1708,7 @@ def construir_comparativo_prog_vs_real(
 
         filas.append({
             "Fecha": f_s,
-            "Jefe de Zona": resolver_jefe_colaborador(rm["ciudad"], cedula=ced),
+            "Jefe de Zona": _ov_cmp.get(ced) or _cm_cmp.get(_normalizar_ciudad(rm["ciudad"]), "Sin asignar"),
             "Ciudad": rm["ciudad"],
             "Cédula": ced,
             "Colaborador": rm["mensajero"],
@@ -3498,14 +3570,14 @@ def render_tab_malla():
                 act_p = act_p[act_p["ciudad"] == f_ciu]
             prog_dia = set(df_m[df_m["fecha"] == f_chk_s]["cedula"].astype(str).str.strip().tolist()) if not df_m.empty else set()
             libres = act_p[~act_p["cedula"].astype(str).str.strip().isin(prog_dia)].copy()
-            libres["Jefe de Zona"] = libres.apply(lambda r: resolver_jefe_colaborador(r.get("ciudad"), jefe_override=r.get("jefe_zona"), cedula=r.get("cedula")), axis=1)
+            libres["Jefe de Zona"] = _serie_jefe_df(libres, col_ciudad="ciudad", usar_col_override=True)
             c_d2.info(f"🟢 Hay **{len(libres)} colaborador(es) activos sin programación** el **{f_chk_s}** (filtro: {f_jefe} / {f_ciu}).")
             st.dataframe(libres[["Jefe de Zona", "cedula", "nombre_completo", "ciudad", "celular", "placa", "vehiculo", "cenco_base"]], use_container_width=True, hide_index=True)
 
         if not df_rango.empty:
             st.markdown("**Resumen por Jefe de Zona, Cliente y Ciudad (en el rango seleccionado)**")
             df_res_tmp = df_rango.copy()
-            df_res_tmp["jefe_zona"] = df_res_tmp.apply(lambda r: resolver_jefe_colaborador(r.get("ciudad"), cedula=r.get("cedula")), axis=1)
+            df_res_tmp["jefe_zona"] = _serie_jefe_df(df_res_tmp, col_ciudad="ciudad", usar_col_override=False)
             res_cc = (
                 df_res_tmp.groupby(["jefe_zona", "empresa_cliente", "ciudad"], as_index=False)
                 .agg(
@@ -4909,7 +4981,7 @@ def render_tab_nomina_estadistica():
         st.info("No hay marcaciones aprobadas para el Jefe de Zona / Ciudad seleccionados.")
         return
 
-    aprob["jefe_zona"] = aprob.apply(lambda r: resolver_jefe_colaborador(r.get("ciudad"), cedula=r.get("cedula")), axis=1)
+    aprob["jefe_zona"] = _serie_jefe_df(aprob, col_ciudad="ciudad", usar_col_override=False)
     nom_tot = aprob.groupby(["jefe_zona", "cedula", "mensajero"], as_index=False).agg(
         dias_laborados=("fecha", "nunique"),
         turnos=("id_reg", "count"),
@@ -5087,10 +5159,7 @@ def render_alerta_sin_jefe_zona(rol_actual: str, mostrar_ruta: bool = True):
     df_p = st.session_state.get("df_personal", pd.DataFrame())
     if df_p is None or df_p.empty:
         return
-    j_res = df_p.apply(
-        lambda r: resolver_jefe_colaborador(r.get("ciudad"), jefe_override=r.get("jefe_zona"), cedula=r.get("cedula")),
-        axis=1,
-    )
+    j_res = _serie_jefe_df(df_p, col_ciudad="ciudad", usar_col_override=True)
     df_sin = df_p[j_res == "Sin asignar"].copy()
     if df_sin.empty:
         return
@@ -5414,10 +5483,7 @@ def render_tab_personal_y_usuarios():
     df_p_all = st.session_state.get("df_personal", pd.DataFrame()).copy()
     if not df_p_all.empty:
         col_jefe_pers_ok = st.session_state.get("col_jefe_pers_ok", False)
-        df_p_all["jefe_zona"] = df_p_all.apply(
-            lambda r: resolver_jefe_colaborador(r.get("ciudad"), jefe_override=r.get("jefe_zona"), cedula=r.get("cedula")),
-            axis=1,
-        )
+        df_p_all["jefe_zona"] = _serie_jefe_df(df_p_all, col_ciudad="ciudad", usar_col_override=True)
         jefes_lista_act = obtener_lista_jefes_zona()
         fp1, fp2, fp3, fp4, fp5 = st.columns([1.1, 0.95, 0.95, 1.3, 1.0])
         f_j_p = fp1.selectbox("👔 Jefe de Zona:", ["Todos"] + jefes_lista_act + ["Sin asignar"], key="pers_f_jefe")
