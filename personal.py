@@ -427,6 +427,11 @@ def dialogo_nuevo_cliente():
 
 
 
+MOTIVOS_PENDIENTE_MALLA_LBL = {
+    "CEDULA_NO_EN_PERSONAL": "Colaborador en malla Excel, no creado en BD (cédula no registrada)",
+    "SIN_CEDULA_EN_PERSONAL": "Colaborador en malla Excel, no creado en BD (sin cédula en Excel)",
+}
+
 def _formatear_nota_pendiente_malla(texto: str) -> str:
     txt = _limpiar_txt(texto)
     return txt.replace(
