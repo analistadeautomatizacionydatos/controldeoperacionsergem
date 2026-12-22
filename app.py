@@ -5683,198 +5683,204 @@ def render_tab_personal_y_usuarios():
                 | df_pv["cedula"].astype(str).str.lower().str.contains(f_b_p, na=False)
             ]
 
-        orden_pref = [
-            "cedula", "nombre_completo", "ciudad", "jefe_zona", "estado", "dia_descanso",
-            "vehiculo", "vinculacion", "cenco_base", "celular", "placa", "pin",
-            "fecha_ingreso", "fecha_corte", "id", "creado_en",
-        ]
-        cols_mostrar = [c for c in orden_pref if c in df_pv.columns] + [c for c in df_pv.columns if c not in orden_pref]
-        df_pv_edit = df_pv[cols_mostrar].sort_values(by=["jefe_zona", "ciudad", "nombre_completo"]).reset_index(drop=True).copy()
-        col_corte_nombre = "fecha_retiro" if "fecha_retiro" in cols_mostrar else ("fecha_corte" if "fecha_corte" in cols_mostrar else None)
-        if col_corte_nombre:
-            df_pv_edit[col_corte_nombre] = df_pv_edit[col_corte_nombre].apply(_a_date_obj_seguro)
-        opciones_jefe_ed = ["Sin asignar"] + jefes_lista_act
-        cols_editables_adm = []
-        if col_jefe_pers_ok:
-            cols_editables_adm.append("jefe_zona")
-        if col_corte_nombre:
-            cols_editables_adm.append(col_corte_nombre)
+        if df_pv.empty:
+            if solo_sin_jz:
+                st.success("✅ Todos los colaboradores coinciden con los filtros y **tienen Jefe de Zona asignado** (0 pendientes).")
+            else:
+                st.info("No se encontraron colaboradores que coincidan con esos filtros.")
+        else:
+            orden_pref = [
+                "cedula", "nombre_completo", "ciudad", "jefe_zona", "estado", "dia_descanso",
+                "vehiculo", "vinculacion", "cenco_base", "celular", "placa", "pin",
+                "fecha_ingreso", "fecha_corte", "id", "creado_en",
+            ]
+            cols_mostrar = [c for c in orden_pref if c in df_pv.columns] + [c for c in df_pv.columns if c not in orden_pref]
+            df_pv_edit = df_pv[cols_mostrar].sort_values(by=["jefe_zona", "ciudad", "nombre_completo"]).reset_index(drop=True).copy()
+            col_corte_nombre = "fecha_retiro" if "fecha_retiro" in cols_mostrar else ("fecha_corte" if "fecha_corte" in cols_mostrar else None)
+            if col_corte_nombre:
+                df_pv_edit[col_corte_nombre] = df_pv_edit[col_corte_nombre].apply(_a_date_obj_seguro)
+            opciones_jefe_ed = ["Sin asignar"] + jefes_lista_act
+            cols_editables_adm = []
+            if col_jefe_pers_ok:
+                cols_editables_adm.append("jefe_zona")
+            if col_corte_nombre:
+                cols_editables_adm.append(col_corte_nombre)
 
-        st.caption(
-            f"Mostrando **{len(df_pv_edit)}** de **{len(df_p_all)}** colaboradores registrados. "
-            "Haz doble clic en **`jefe_zona`** para asignar/cambiar el Jefe de Zona "
-            "(si vuelves a elegir `Sin asignar`, heredará el jefe de su ciudad si esta tiene uno) "
-            + (f"o en **`{col_corte_nombre}`** para corregir el último día laborado de personal retirado/inactivo, " if col_corte_nombre else "")
-            + "y pulsa **💾 Guardar Cambios (Jefe / Corte)**."
-        )
-        if not col_jefe_pers_ok:
-            st.info(
-                "ℹ️ Para guardar el campo `jefe_zona` directamente desde esta tabla, ejecuta primero el script "
-                "`configurar_jefes_zona_y_asignacion.sql` en Supabase y pulsa **🔄 Sincronizar Supabase**."
+            st.caption(
+                f"Mostrando **{len(df_pv_edit)}** de **{len(df_p_all)}** colaboradores registrados. "
+                "Haz doble clic en **`jefe_zona`** para asignar/cambiar el Jefe de Zona "
+                "(si vuelves a elegir `Sin asignar`, heredará el jefe de su ciudad si esta tiene uno) "
+                + (f"o en **`{col_corte_nombre}`** para corregir el último día laborado de personal retirado/inactivo, " if col_corte_nombre else "")
+                + "y pulsa **💾 Guardar Cambios (Jefe / Corte)**."
             )
-
-        col_cfg_adm = {
-            "jefe_zona": st.column_config.SelectboxColumn(
-                "jefe_zona",
-                options=opciones_jefe_ed,
-                required=True,
-                help="Selecciona el Jefe de Zona responsable de este colaborador.",
-                width="medium",
-            ),
-        }
-        if col_corte_nombre:
-            col_cfg_adm[col_corte_nombre] = st.column_config.DateColumn(
-                col_corte_nombre,
-                format="YYYY-MM-DD",
-                help="Último día laborado (solo para personal retirado/inactivo). En la Matriz se muestra hasta esta fecha.",
-                width="medium",
-            )
-
-        ed_ver = st.session_state.get("ed_ver", 0)
-        ed_pv = st.data_editor(
-            df_pv_edit,
-            use_container_width=True,
-            hide_index=True,
-            disabled=[c for c in cols_mostrar if c not in cols_editables_adm],
-            column_config=col_cfg_adm,
-            key=f"ed_base_personal_adm_{ed_ver}_{f_j_p}_{f_c_p}_{f_e_p}_{f_b_p}_{solo_sin_jz}",
-        )
-
-        cb_z1, cb_z2 = st.columns([2.2, 1.1])
-        asignar_ciu_auto = cb_z1.checkbox(
-            "🗺️ Si la ciudad no tiene Jefe de Zona aún (ej. IBAGUE), asignarla también en Cobertura Regional (`zonas_ciudades`)",
-            value=True,
-            key="chk_auto_asignar_ciu_jz",
-            disabled=not (col_jefe_pers_ok and st.session_state.get("tabla_zonas_ok", False)),
-        )
-        if cb_z2.button(
-            "💾 Guardar Cambios (Jefe / Corte)",
-            type="primary",
-            use_container_width=True,
-            key="btn_guardar_jefe_pers_adm",
-            disabled=not cols_editables_adm,
-        ):
-            mapa_orig_jp = {
-                _limpiar_txt(ro["cedula"]): (
-                    _limpiar_txt(ro["jefe_zona"]),
-                    _a_fecha_str_segura(ro[col_corte_nombre]) if col_corte_nombre else "",
-                    _limpiar_txt(ro.get("estado")),
-                    _limpiar_txt(ro.get("ciudad")).upper(),
-                    _limpiar_txt(ro.get("nombre_completo")),
+            if not col_jefe_pers_ok:
+                st.info(
+                    "ℹ️ Para guardar el campo `jefe_zona` directamente desde esta tabla, ejecuta primero el script "
+                    "`configurar_jefes_zona_y_asignacion.sql` en Supabase y pulsa **🔄 Sincronizar Supabase**."
                 )
-                for _, ro in df_pv_edit.iterrows()
+
+            col_cfg_adm = {
+                "jefe_zona": st.column_config.SelectboxColumn(
+                    "jefe_zona",
+                    options=opciones_jefe_ed,
+                    required=True,
+                    help="Selecciona el Jefe de Zona responsable de este colaborador.",
+                    width="medium",
+                ),
             }
-            cambios_jp = 0
-            errores_jp = []
-            eventos_jp = []
-            ciudades_auto_map: dict[str, set[str]] = {}
+            if col_corte_nombre:
+                col_cfg_adm[col_corte_nombre] = st.column_config.DateColumn(
+                    col_corte_nombre,
+                    format="YYYY-MM-DD",
+                    help="Último día laborado (solo para personal retirado/inactivo). En la Matriz se muestra hasta esta fecha.",
+                    width="medium",
+                )
 
-            for _, rn in ed_pv.iterrows():
-                ced_r = _limpiar_txt(rn.get("cedula"))
-                if not ced_r or ced_r not in mapa_orig_jp:
-                    continue
-                j_old, fc_old, est_r, ciu_r, nom_r = mapa_orig_jp[ced_r]
-                j_new = (_canonizar_jefe_zona(rn.get("jefe_zona")) or "Sin asignar") if col_jefe_pers_ok else j_old
-                fc_new = _a_fecha_str_segura(rn.get(col_corte_nombre)) if col_corte_nombre else fc_old
+            ed_ver = st.session_state.get("ed_ver", 0)
+            ed_pv = st.data_editor(
+                df_pv_edit,
+                use_container_width=True,
+                hide_index=True,
+                disabled=[c for c in cols_mostrar if c not in cols_editables_adm],
+                column_config=col_cfg_adm,
+                key=f"ed_base_personal_adm_{ed_ver}_{f_j_p}_{f_c_p}_{f_e_p}_{f_b_p}_{solo_sin_jz}",
+            )
 
-                cambio_j = col_jefe_pers_ok and (j_new != j_old)
-                cambio_fc = bool(col_corte_nombre) and (fc_new != fc_old)
-                if not cambio_j and not cambio_fc:
-                    continue
-
-                if cambio_fc and est_r == "Activo" and fc_new:
-                    errores_jp.append(
-                        f"Cédula {ced_r} ({nom_r}): está Activo; para fijarle fecha de corte usa el botón Retirar / Reactivar Trabajador."
+            cb_z1, cb_z2 = st.columns([2.2, 1.1])
+            asignar_ciu_auto = cb_z1.checkbox(
+                "🗺️ Si la ciudad no tiene Jefe de Zona aún (ej. IBAGUE), asignarla también en Cobertura Regional (`zonas_ciudades`)",
+                value=True,
+                key="chk_auto_asignar_ciu_jz",
+                disabled=not (col_jefe_pers_ok and st.session_state.get("tabla_zonas_ok", False)),
+            )
+            if cb_z2.button(
+                "💾 Guardar Cambios (Jefe / Corte)",
+                type="primary",
+                use_container_width=True,
+                key="btn_guardar_jefe_pers_adm",
+                disabled=not cols_editables_adm,
+            ):
+                mapa_orig_jp = {
+                    _limpiar_txt(ro["cedula"]): (
+                        _limpiar_txt(ro["jefe_zona"]),
+                        _a_fecha_str_segura(ro[col_corte_nombre]) if col_corte_nombre else "",
+                        _limpiar_txt(ro.get("estado")),
+                        _limpiar_txt(ro.get("ciudad")).upper(),
+                        _limpiar_txt(ro.get("nombre_completo")),
                     )
-                    if not cambio_j:
+                    for _, ro in df_pv_edit.iterrows()
+                }
+                cambios_jp = 0
+                errores_jp = []
+                eventos_jp = []
+                ciudades_auto_map: dict[str, set[str]] = {}
+
+                for _, rn in ed_pv.iterrows():
+                    ced_r = _limpiar_txt(rn.get("cedula"))
+                    if not ced_r or ced_r not in mapa_orig_jp:
                         continue
-                    cambio_fc = False
+                    j_old, fc_old, est_r, ciu_r, nom_r = mapa_orig_jp[ced_r]
+                    j_new = (_canonizar_jefe_zona(rn.get("jefe_zona")) or "Sin asignar") if col_jefe_pers_ok else j_old
+                    fc_new = _a_fecha_str_segura(rn.get(col_corte_nombre)) if col_corte_nombre else fc_old
 
-                payload_upd = {}
-                det_ant_u = {}
-                det_new_u = {}
-                desc_partes = []
-                if cambio_j:
-                    payload_upd["jefe_zona"] = None if j_new == "Sin asignar" else j_new
-                    det_ant_u["jefe_zona"] = j_old
-                    det_new_u["jefe_zona"] = j_new
-                    desc_partes.append(f"Jefe '{j_old}' → '{j_new}'")
-                if cambio_fc and col_corte_nombre:
-                    payload_upd[col_corte_nombre] = fc_new or None
-                    det_ant_u[col_corte_nombre] = fc_old
-                    det_new_u[col_corte_nombre] = fc_new
-                    desc_partes.append(f"Corte '{fc_old or 'vacío'}' → '{fc_new or 'vacío'}'")
+                    cambio_j = col_jefe_pers_ok and (j_new != j_old)
+                    cambio_fc = bool(col_corte_nombre) and (fc_new != fc_old)
+                    if not cambio_j and not cambio_fc:
+                        continue
 
-                ok_j, err_j = actualizar_personal_sb(ced_r, payload_upd)
-                if ok_j:
-                    cambios_jp += 1
-                    eventos_jp.append({
-                        "modulo": "Personal",
-                        "accion": "ASIGNAR_JEFE_ZONA" if (cambio_j and not cambio_fc) else "ACTUALIZAR_PERSONAL",
-                        "tabla_afectada": "personal",
-                        "registro_id": ced_r,
-                        "ciudad": ciu_r or "NACIONAL",
-                        "jefe_zona": j_new if j_new != "Sin asignar" else "Nacional",
-                        "descripcion": f"Actualizó {nom_r} ({ced_r} — {ciu_r}): {' | '.join(desc_partes)}",
-                        "detalle_anterior": det_ant_u,
-                        "detalle_nuevo": det_new_u,
-                    })
-                    if cambio_j and asignar_ciu_auto and j_new != "Sin asignar" and ciu_r:
-                        ciu_n = _normalizar_ciudad(ciu_r)
-                        if ciu_n and resolver_jefe_zona_por_ciudad(ciu_n) == "Sin asignar":
-                            ciudades_auto_map.setdefault(ciu_n, set()).add(j_new)
-                else:
-                    errores_jp.append(f"Cédula {ced_r} ({nom_r}): {err_j}")
+                    if cambio_fc and est_r == "Activo" and fc_new:
+                        errores_jp.append(
+                            f"Cédula {ced_r} ({nom_r}): está Activo; para fijarle fecha de corte usa el botón Retirar / Reactivar Trabajador."
+                        )
+                        if not cambio_j:
+                            continue
+                        cambio_fc = False
 
-            cius_guardadas = []
-            cius_conflicto = []
-            if asignar_ciu_auto and st.session_state.get("tabla_zonas_ok", False) and ciudades_auto_map:
-                actor_nom = _limpiar_txt(st.session_state.auth.get("nombre")) or "Sistema"
-                ahora_iso = ahora_co().isoformat()
-                filas_zc_auto = []
-                for ciu_n, jefes_set in ciudades_auto_map.items():
-                    if len(jefes_set) == 1:
-                        j_uni = next(iter(jefes_set))
-                        filas_zc_auto.append({
-                            "ciudad_norm": ciu_n,
-                            "ciudad_nombre": ciu_n,
-                            "jefe_zona": j_uni,
-                            "actualizado_por": actor_nom,
-                            "actualizado_en": ahora_iso,
-                        })
-                        cius_guardadas.append(f"{ciu_n} → {j_uni}")
+                    payload_upd = {}
+                    det_ant_u = {}
+                    det_new_u = {}
+                    desc_partes = []
+                    if cambio_j:
+                        payload_upd["jefe_zona"] = None if j_new == "Sin asignar" else j_new
+                        det_ant_u["jefe_zona"] = j_old
+                        det_new_u["jefe_zona"] = j_new
+                        desc_partes.append(f"Jefe '{j_old}' → '{j_new}'")
+                    if cambio_fc and col_corte_nombre:
+                        payload_upd[col_corte_nombre] = fc_new or None
+                        det_ant_u[col_corte_nombre] = fc_old
+                        det_new_u[col_corte_nombre] = fc_new
+                        desc_partes.append(f"Corte '{fc_old or 'vacío'}' → '{fc_new or 'vacío'}'")
+
+                    ok_j, err_j = actualizar_personal_sb(ced_r, payload_upd)
+                    if ok_j:
+                        cambios_jp += 1
                         eventos_jp.append({
-                            "modulo": "Usuarios Sistema",
-                            "accion": "ASIGNAR_CIUDAD_ZONA",
-                            "tabla_afectada": "zonas_ciudades",
-                            "registro_id": ciu_n,
-                            "ciudad": ciu_n,
-                            "jefe_zona": j_uni,
-                            "descripcion": f"Asignó automáticamente ciudad sin dueño {ciu_n} al Jefe de Zona {j_uni}",
-                            "detalle_nuevo": {"ciudad_norm": ciu_n, "jefe_zona": j_uni},
+                            "modulo": "Personal",
+                            "accion": "ASIGNAR_JEFE_ZONA" if (cambio_j and not cambio_fc) else "ACTUALIZAR_PERSONAL",
+                            "tabla_afectada": "personal",
+                            "registro_id": ced_r,
+                            "ciudad": ciu_r or "NACIONAL",
+                            "jefe_zona": j_new if j_new != "Sin asignar" else "Nacional",
+                            "descripcion": f"Actualizó {nom_r} ({ced_r} — {ciu_r}): {' | '.join(desc_partes)}",
+                            "detalle_anterior": det_ant_u,
+                            "detalle_nuevo": det_new_u,
                         })
+                        if cambio_j and asignar_ciu_auto and j_new != "Sin asignar" and ciu_r:
+                            ciu_n = _normalizar_ciudad(ciu_r)
+                            if ciu_n and resolver_jefe_zona_por_ciudad(ciu_n) == "Sin asignar":
+                                ciudades_auto_map.setdefault(ciu_n, set()).add(j_new)
                     else:
-                        cius_conflicto.append(f"{ciu_n} (elegiste varios jefes distintos)")
-                if filas_zc_auto:
-                    ok_za, err_za = upsert_zonas_ciudades_sb(filas_zc_auto)
-                    if not ok_za:
-                        errores_jp.append(f"Error guardando ciudades automáticas: {err_za}")
-                        cius_guardadas = []
+                        errores_jp.append(f"Cédula {ced_r} ({nom_r}): {err_j}")
 
-            if errores_jp:
-                st.error(" | ".join(errores_jp))
-            if cambios_jp > 0:
-                log_traza_lote(eventos_jp)
-                cargar_todo(False)
-                msg_ok = f"✅ Se actualizaron **{cambios_jp}** colaborador(es) en Base Maestra de Personal."
-                if cius_guardadas:
-                    msg_ok += f" También se asignó la cobertura regional: **{', '.join(cius_guardadas)}**."
-                if cius_conflicto:
-                    msg_ok += f" (No se asignó automáticamente la ciudad {', '.join(cius_conflicto)}.)"
-                st.session_state["flash_msg"] = ("warning" if (errores_jp or cius_conflicto) else "success", msg_ok)
-                st.rerun()
-            elif not errores_jp:
-                st.info("No se detectaron cambios nuevos en `jefe_zona` ni en `fecha_corte`.")
+                cius_guardadas = []
+                cius_conflicto = []
+                if asignar_ciu_auto and st.session_state.get("tabla_zonas_ok", False) and ciudades_auto_map:
+                    actor_nom = _limpiar_txt(st.session_state.auth.get("nombre")) or "Sistema"
+                    ahora_iso = ahora_co().isoformat()
+                    filas_zc_auto = []
+                    for ciu_n, jefes_set in ciudades_auto_map.items():
+                        if len(jefes_set) == 1:
+                            j_uni = next(iter(jefes_set))
+                            filas_zc_auto.append({
+                                "ciudad_norm": ciu_n,
+                                "ciudad_nombre": ciu_n,
+                                "jefe_zona": j_uni,
+                                "actualizado_por": actor_nom,
+                                "actualizado_en": ahora_iso,
+                            })
+                            cius_guardadas.append(f"{ciu_n} → {j_uni}")
+                            eventos_jp.append({
+                                "modulo": "Usuarios Sistema",
+                                "accion": "ASIGNAR_CIUDAD_ZONA",
+                                "tabla_afectada": "zonas_ciudades",
+                                "registro_id": ciu_n,
+                                "ciudad": ciu_n,
+                                "jefe_zona": j_uni,
+                                "descripcion": f"Asignó automáticamente ciudad sin dueño {ciu_n} al Jefe de Zona {j_uni}",
+                                "detalle_nuevo": {"ciudad_norm": ciu_n, "jefe_zona": j_uni},
+                            })
+                        else:
+                            cius_conflicto.append(f"{ciu_n} (elegiste varios jefes distintos)")
+                    if filas_zc_auto:
+                        ok_za, err_za = upsert_zonas_ciudades_sb(filas_zc_auto)
+                        if not ok_za:
+                            errores_jp.append(f"Error guardando ciudades automáticas: {err_za}")
+                            cius_guardadas = []
+
+                if errores_jp:
+                    st.error(" | ".join(errores_jp))
+                if cambios_jp > 0:
+                    log_traza_lote(eventos_jp)
+                    cargar_todo(False)
+                    msg_ok = f"✅ Se actualizaron **{cambios_jp}** colaborador(es) en Base Maestra de Personal."
+                    if cius_guardadas:
+                        msg_ok += f" También se asignó la cobertura regional: **{', '.join(cius_guardadas)}**."
+                    if cius_conflicto:
+                        msg_ok += f" (No se asignó automáticamente la ciudad {', '.join(cius_conflicto)}.)"
+                    st.session_state["flash_msg"] = ("warning" if (errores_jp or cius_conflicto) else "success", msg_ok)
+                    st.rerun()
+                elif not errores_jp:
+                    st.info("No se detectaron cambios nuevos en `jefe_zona` ni en `fecha_corte`.")
     else:
         st.info("Sin registros en `personal`.")
 
